@@ -119,6 +119,12 @@ api.telegram.org
 - **Log export & clear**: `GET /api/logs/export?format=csv|json` downloads filtered logs; `DELETE /api/logs` clears traffic history.
 - **Live policy settings**: `GET /api/settings` and `PATCH /api/settings` (`default_action`, `auto_record_domains`, `audit_mode`) persist to SQLite and apply immediately without restarting.
 
+### Automated Updates
+
+- **Update workflow** (`.github/workflows/update-deps.yml`): runs weekly (Monday 03:00 UTC) or manually via `workflow_dispatch` to check for a new stable Rust release (updating `rust-toolchain.toml`, `Cargo.toml`, and `Dockerfile` only after verifying `rust:<version>-bookworm` exists on Docker Hub), run `cargo update`, verify `fmt`/`clippy`/`test`, and open a Pull Request.
+- **Dependabot** (`.github/dependabot.yml`): weekly grouped PRs for `cargo`, `docker`, and pinned `github-actions`.
+- **Required repo setting**: enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** so the update workflow can open PRs.
+
 ## Local Development & Testing
 
 ```bash

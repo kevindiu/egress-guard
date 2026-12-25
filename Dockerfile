@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
+ARG RUST_VERSION=1.100.0
+
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS builder
 
 ARG TARGETARCH
 

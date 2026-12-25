@@ -17,10 +17,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Read Rust version from rust-toolchain.toml
+        id: rust
+        run: |
+          VERSION=$(grep -E '^channel\s*=' rust-toolchain.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Using Rust ${VERSION}"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
