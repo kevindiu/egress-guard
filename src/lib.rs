@@ -23,6 +23,13 @@ use tokio::sync::broadcast;
 #[derive(Debug, Clone)]
 pub struct RuntimeOptions {
     pub rdns_ttl: Duration,
+    pub rdns_timeout: Duration,
+    pub rdns_cache_max_entries: usize,
+    pub max_concurrent_connections: usize,
+    pub header_timeout: Option<Duration>,
+    pub tunnel_idle_timeout: Option<Duration>,
+    pub shutdown_drain_timeout: Duration,
+    pub sse_keepalive: Duration,
     pub audit_mode: bool,
     pub normalize_compose_names: bool,
     pub metrics_public: bool,
@@ -34,6 +41,13 @@ impl Default for RuntimeOptions {
     fn default() -> Self {
         Self {
             rdns_ttl: Duration::from_secs(60),
+            rdns_timeout: Duration::from_millis(500),
+            rdns_cache_max_entries: 2048,
+            max_concurrent_connections: 512,
+            header_timeout: Some(Duration::from_secs(30)),
+            tunnel_idle_timeout: Some(Duration::from_secs(300)),
+            shutdown_drain_timeout: Duration::from_secs(5),
+            sse_keepalive: Duration::from_secs(15),
             audit_mode: false,
             normalize_compose_names: true,
             metrics_public: false,
@@ -76,7 +90,13 @@ pub async fn init_state_with_options(
     let labels = db.list_source_labels().await?;
 
     let allowlist = AllowlistStore::new(rules);
-    let sources = SourceResolver::new(labels, options.rdns_ttl, options.normalize_compose_names);
+    let sources = SourceResolver::with_limits(
+        labels,
+        options.rdns_ttl,
+        options.rdns_timeout,
+        options.rdns_cache_max_entries,
+        options.normalize_compose_names,
+    );
     let (events_tx, _) = broadcast::channel::<TrafficLog>(1024);
     let ready = Arc::new(AtomicBool::new(false));
     let audit_mode = Arc::new(AtomicBool::new(options.audit_mode));
@@ -100,6 +120,11 @@ pub async fn init_state_with_options(
         metrics_public: options.metrics_public,
         allowed_http_ports: policy.http_ports.clone(),
         allowed_connect_ports: policy.connect_ports.clone(),
+        max_concurrent_connections: options.max_concurrent_connections.max(1),
+        header_timeout: options.header_timeout,
+        tunnel_idle_timeout: options.tunnel_idle_timeout,
+        shutdown_drain_timeout: options.shutdown_drain_timeout,
+        sse_keepalive: options.sse_keepalive,
     };
 
     let proxy_ctx = ProxyContext {
@@ -115,6 +140,10 @@ pub async fn init_state_with_options(
         auto_record_domains,
         active_connections,
         active_tunnels,
+        max_concurrent_connections: options.max_concurrent_connections.max(1),
+        header_timeout: options.header_timeout,
+        tunnel_idle_timeout: options.tunnel_idle_timeout,
+        shutdown_drain_timeout: options.shutdown_drain_timeout,
     };
 
     Ok((app_state, proxy_ctx))

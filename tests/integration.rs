@@ -852,3 +852,105 @@ async fn default_allow_auto_record_and_deny_override() {
     let _ = s_tx.send(true);
     let _ = s_task.await;
 }
+
+#[tokio::test]
+async fn tunnel_idle_timeout_closes_inactive_connect_and_logs_bytes() {
+    let echo = start_mock_echo_server().await;
+    let mut records = HashMap::new();
+    records.insert("idle.example.com".to_string(), vec![echo]);
+
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    db.insert_allowlist(
+        "idle.example.com".to_string(),
+        "global".to_string(),
+        "".to_string(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let auth = AuthConfig::new(None, Some("test-secret"), false);
+    let policy = ProxyPolicy::for_testing(vec![80, 443], vec![echo.port()], false);
+    let resolver = Arc::new(MapResolver { records });
+
+    let (app_state, proxy_ctx) = egress_guard::init_state_with_options(
+        db.clone(),
+        auth,
+        policy,
+        resolver,
+        egress_guard::RuntimeOptions {
+            max_concurrent_connections: 32,
+            header_timeout: Some(Duration::from_secs(5)),
+            tunnel_idle_timeout: Some(Duration::from_millis(200)),
+            shutdown_drain_timeout: Duration::from_secs(3),
+            sse_keepalive: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Verify /api/settings exposes configured connection & timeout values
+    let app = build_router(app_state);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/settings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let settings: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(settings["max_concurrent_connections"], 32);
+    assert_eq!(settings["proxy_header_timeout_secs"], 5);
+    assert_eq!(settings["proxy_shutdown_drain_secs"], 3);
+    assert_eq!(settings["sse_keepalive_secs"], 10);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(serve_proxy(listener, proxy_ctx, shutdown_rx));
+
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let connect_req = format!(
+        "CONNECT idle.example.com:{} HTTP/1.1\r\nHost: idle.example.com:{}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    stream.write_all(connect_req.as_bytes()).await.unwrap();
+
+    let mut hdr_buf = vec![0u8; 256];
+    let n = stream.read(&mut hdr_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&hdr_buf[..n]).starts_with("HTTP/1.1 200"));
+
+    let payload = b"ping-before-idle";
+    stream.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, payload);
+
+    // Stay idle: proxy must close the tunnel automatically within ~1s
+    let mut eof_buf = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut eof_buf))
+        .await
+        .expect("idle tunnel should be closed by proxy timeout");
+    assert_eq!(read_res.unwrap(), 0, "expected clean EOF on idle timeout");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let logs = db
+        .query_logs(LogFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.items.len(), 1);
+    assert_eq!(logs.items[0].bytes_sent, payload.len() as i64);
+    assert_eq!(logs.items[0].bytes_received, payload.len() as i64);
+
+    let _ = shutdown_tx.send(true);
+    let _ = task.await;
+}

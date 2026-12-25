@@ -14,11 +14,16 @@ struct CompiledOverride {
 type RdnsCacheEntry = (Option<String>, Instant);
 type RdnsCache = Arc<RwLock<HashMap<IpAddr, RdnsCacheEntry>>>;
 
+const DEFAULT_RDNS_TIMEOUT_MS: u64 = 500;
+const DEFAULT_RDNS_CACHE_MAX_ENTRIES: usize = 2048;
+
 #[derive(Clone)]
 pub struct SourceResolver {
     overrides: Arc<RwLock<Vec<CompiledOverride>>>,
     rdns_cache: RdnsCache,
     rdns_ttl: Duration,
+    rdns_timeout: Duration,
+    rdns_cache_max_entries: usize,
     normalize_compose_names: bool,
 }
 
@@ -28,10 +33,28 @@ impl SourceResolver {
         rdns_ttl: Duration,
         normalize_compose_names: bool,
     ) -> Self {
+        Self::with_limits(
+            labels,
+            rdns_ttl,
+            Duration::from_millis(DEFAULT_RDNS_TIMEOUT_MS),
+            DEFAULT_RDNS_CACHE_MAX_ENTRIES,
+            normalize_compose_names,
+        )
+    }
+
+    pub fn with_limits(
+        labels: Vec<SourceLabel>,
+        rdns_ttl: Duration,
+        rdns_timeout: Duration,
+        rdns_cache_max_entries: usize,
+        normalize_compose_names: bool,
+    ) -> Self {
         let resolver = Self {
             overrides: Arc::new(RwLock::new(Vec::new())),
             rdns_cache: Arc::new(RwLock::new(HashMap::new())),
             rdns_ttl,
+            rdns_timeout,
+            rdns_cache_max_entries: rdns_cache_max_entries.max(1),
             normalize_compose_names,
         };
         resolver.replace_overrides(labels);
@@ -68,7 +91,8 @@ impl SourceResolver {
             return cached.unwrap_or_else(|| ip.to_string());
         }
 
-        let resolved = lookup_rdns_short_name(ip, self.normalize_compose_names).await;
+        let resolved =
+            lookup_rdns_short_name(ip, self.rdns_timeout, self.normalize_compose_names).await;
         self.store_cache(ip, resolved.clone());
 
         resolved.unwrap_or_else(|| ip.to_string())
@@ -100,7 +124,7 @@ impl SourceResolver {
         }
         if let Ok(mut guard) = self.rdns_cache.write() {
             // Keep cache bounded in long-running instances.
-            if guard.len() > 2048 {
+            if guard.len() > self.rdns_cache_max_entries {
                 let now = Instant::now();
                 guard.retain(|_, (_, exp)| now < *exp);
             }
@@ -170,12 +194,13 @@ pub fn simplify_compose_name(name: &str) -> String {
     name.to_string()
 }
 
-async fn lookup_rdns_short_name(ip: IpAddr, normalize_compose: bool) -> Option<String> {
+async fn lookup_rdns_short_name(
+    ip: IpAddr,
+    timeout: Duration,
+    normalize_compose: bool,
+) -> Option<String> {
     let fut = tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&ip).ok());
-    let hostname = tokio::time::timeout(Duration::from_millis(500), fut)
-        .await
-        .ok()?
-        .ok()??;
+    let hostname = tokio::time::timeout(timeout, fut).await.ok()?.ok()??;
     extract_service_name(&hostname, ip, normalize_compose)
 }
 

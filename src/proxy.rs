@@ -11,7 +11,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue, HOST};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
@@ -20,10 +20,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -43,6 +43,10 @@ pub struct ProxyContext {
     pub auto_record_domains: Arc<AtomicBool>,
     pub active_connections: Arc<AtomicU64>,
     pub active_tunnels: Arc<AtomicU64>,
+    pub max_concurrent_connections: usize,
+    pub header_timeout: Option<Duration>,
+    pub tunnel_idle_timeout: Option<Duration>,
+    pub shutdown_drain_timeout: Duration,
 }
 
 struct ActiveGaugeGuard(Arc<AtomicU64>);
@@ -71,9 +75,25 @@ pub async fn serve_proxy(
         info!(addr = %local, "forward proxy listening");
     }
 
+    let conn_limit = Arc::new(Semaphore::new(ctx.max_concurrent_connections.max(1)));
     let mut tasks = JoinSet::new();
 
     loop {
+        let permit = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    info!("forward proxy shutting down, draining active connections");
+                    break;
+                }
+                continue;
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            p = conn_limit.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
@@ -88,6 +108,7 @@ pub async fn serve_proxy(
                         let conn_ctx = ctx.clone();
                         let conn_shutdown = shutdown.clone();
                         tasks.spawn(async move {
+                            let _permit = permit;
                             handle_client_connection(stream, peer_addr, conn_ctx, conn_shutdown).await;
                         });
                     }
@@ -102,7 +123,7 @@ pub async fn serve_proxy(
 
     ctx.ready.store(false, Ordering::Release);
 
-    let drain = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let drain = tokio::time::timeout(ctx.shutdown_drain_timeout, async {
         while tasks.join_next().await.is_some() {}
     });
     if drain.await.is_err() {
@@ -119,16 +140,25 @@ async fn handle_client_connection(
 ) {
     let _conn_guard = ActiveGaugeGuard::acquire(ctx.active_connections.clone());
     let io = TokioIo::new(stream);
+    let header_timeout = ctx.header_timeout;
+    let drain_timeout = ctx.shutdown_drain_timeout.min(Duration::from_secs(2));
+    let req_shutdown = shutdown.clone();
     let service = service_fn(move |req| {
         let ctx = ctx.clone();
-        async move { handle_request(req, peer_addr, ctx).await }
+        let req_shutdown = req_shutdown.clone();
+        async move { handle_request(req, peer_addr, ctx, req_shutdown).await }
     });
 
-    let conn = hyper::server::conn::http1::Builder::new()
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
         .preserve_header_case(true)
         .title_case_headers(true)
-        .serve_connection(io, service)
-        .with_upgrades();
+        .timer(TokioTimer::new());
+    if let Some(timeout) = header_timeout {
+        builder.header_read_timeout(timeout);
+    }
+
+    let conn = builder.serve_connection(io, service).with_upgrades();
 
     tokio::pin!(conn);
 
@@ -140,7 +170,7 @@ async fn handle_client_connection(
         }
         _ = shutdown.changed() => {
             conn.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn).await;
+            let _ = tokio::time::timeout(drain_timeout, conn).await;
         }
     }
 }
@@ -149,9 +179,10 @@ async fn handle_request(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
     ctx: ProxyContext,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
     if req.method() == Method::CONNECT {
-        Ok(handle_connect(req, peer_addr, ctx).await)
+        Ok(handle_connect(req, peer_addr, ctx, shutdown).await)
     } else {
         Ok(handle_http(req, peer_addr, ctx).await)
     }
@@ -161,6 +192,7 @@ async fn handle_connect(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
     ctx: ProxyContext,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     let start = Instant::now();
     let client_ip = crate::ssrf::normalize_ip(peer_addr.ip());
@@ -289,7 +321,7 @@ async fn handle_connect(
         }
     };
 
-    let (mut upstream, _addr) =
+    let (upstream, _addr) =
         match resolve_and_dial(&host, port, &ctx.policy, ctx.resolver.as_ref()).await {
             Ok(res) => res,
             Err(err) => {
@@ -343,17 +375,34 @@ async fn handle_connect(
 
     tokio::spawn(async move {
         let _tunnel_guard = ActiveGaugeGuard::acquire(ctx_clone.active_tunnels.clone());
+        let bytes_sent = Arc::new(AtomicU64::new(0));
+        let bytes_received = Arc::new(AtomicU64::new(0));
+        let mut counting_upstream =
+            CountingStream::new(upstream, bytes_sent.clone(), bytes_received.clone());
+
         match upgrade_fut.await {
             Ok(upgraded) => {
                 let mut client_io = TokioIo::new(upgraded);
-                let (sent, received) =
-                    match tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await {
-                        Ok((tx, rx)) => (tx, rx),
-                        Err(e) => {
+                let idle_timeout = ctx_clone.tunnel_idle_timeout;
+                let tx_watch = bytes_sent.clone();
+                let rx_watch = bytes_received.clone();
+
+                tokio::select! {
+                    res = tokio::io::copy_bidirectional(&mut client_io, &mut counting_upstream) => {
+                        if let Err(e) = res {
                             debug!(target = %host, error = %e, "CONNECT tunnel closed");
-                            (0, 0)
                         }
-                    };
+                    }
+                    _ = idle_watchdog(tx_watch, rx_watch, idle_timeout), if idle_timeout.is_some() => {
+                        debug!(target = %host, "CONNECT tunnel closed due to idle timeout");
+                    }
+                    _ = shutdown.changed() => {
+                        debug!(target = %host, "CONNECT tunnel closing on shutdown");
+                    }
+                }
+
+                let sent = bytes_sent.load(Ordering::Relaxed);
+                let received = bytes_received.load(Ordering::Relaxed);
                 let duration_ms = start.elapsed().as_millis() as u64;
                 if let Some(id) = log_id {
                     if let Ok(Some(updated)) = ctx_clone
@@ -802,6 +851,32 @@ fn text_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
         builder = builder.header("connection", "close");
     }
     builder.body(body).unwrap()
+}
+
+async fn idle_watchdog(
+    bytes_sent: Arc<AtomicU64>,
+    bytes_received: Arc<AtomicU64>,
+    idle_timeout: Option<Duration>,
+) {
+    let Some(limit) = idle_timeout else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let tick = (limit / 2).clamp(Duration::from_millis(50), Duration::from_secs(15));
+    let mut last_total =
+        bytes_sent.load(Ordering::Relaxed) + bytes_received.load(Ordering::Relaxed);
+    let mut last_activity = Instant::now();
+
+    loop {
+        tokio::time::sleep(tick).await;
+        let current = bytes_sent.load(Ordering::Relaxed) + bytes_received.load(Ordering::Relaxed);
+        if current != last_total {
+            last_total = current;
+            last_activity = Instant::now();
+        } else if last_activity.elapsed() >= limit {
+            return;
+        }
+    }
 }
 
 struct CountingStream<S> {

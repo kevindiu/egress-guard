@@ -84,11 +84,20 @@ api.telegram.org
 | `DB_PATH` | `/data/egress-guard.db` | SQLite database file path |
 | `APP_PASSWORD` | *(unset)* | Password protecting UI/API (logs loud warning if unset) |
 | `SESSION_SECRET` | *(random)* | Secret for HMAC-SHA256 session cookies (ephemeral if unset) |
+| `SESSION_TTL_SECS` | `604800` | Session cookie lifetime in seconds (minimum `60`) |
 | `COOKIE_SECURE` | `false` | Add `Secure` attribute to session cookie |
 | `ALLOWLIST_SEED_FILE` | *(unset)* | Optional read-only plain-text seed file loaded when DB is empty |
 | `LOG_RETENTION_ROWS` | `10000` | Maximum traffic log rows retained in SQLite |
 | `RDNS_TTL_SECS` | `60` | Cache TTL for reverse DNS source identification |
+| `RDNS_TIMEOUT_MS` | `500` | Reverse DNS lookup timeout in milliseconds |
+| `RDNS_CACHE_MAX_ENTRIES` | `2048` | Maximum entries kept in the reverse DNS cache |
 | `PROXY_CONNECT_TIMEOUT_SECS` | `10` | DNS resolution and upstream TCP connect timeout |
+| `MAX_CONCURRENT_CONNECTIONS` | `512` | Maximum concurrent client connections accepted by the proxy |
+| `PROXY_HEADER_TIMEOUT_SECS` | `30` | HTTP request header read timeout (`0` disables) |
+| `PROXY_TUNNEL_IDLE_TIMEOUT_SECS` | `300` | Idle timeout for HTTPS `CONNECT` tunnels (`0` disables) |
+| `PROXY_SHUTDOWN_DRAIN_SECS` | `5` | Graceful shutdown drain timeout |
+| `SSE_KEEPALIVE_SECS` | `15` | SSE live-monitor keep-alive interval |
+| `HEALTHCHECK_TIMEOUT_SECS` | `3` | Timeout used by `egress-guard healthcheck` |
 | `AUDIT_MODE` | `false` | Log unallowlisted domains as `WOULD_DENY` instead of blocking (SSRF, port, and explicit `DENY` rules stay enforced) |
 | `DEFAULT_ACTION` | `deny` | Default action when no rule matches (`deny` for allowlist mode, `allow` for record-and-block mode) |
 | `AUTO_RECORD_DOMAINS` | `false` | In `DEFAULT_ACTION=allow` mode, auto-save newly accessed domains as `ALLOW` rules so any host can be flipped to `DENY` in one click |

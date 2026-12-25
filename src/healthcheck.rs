@@ -9,8 +9,13 @@ pub fn run_healthcheck() -> i32 {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(8087);
 
+    let timeout_secs: u64 = env::var("HEALTHCHECK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(3);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_secs(3);
+    let timeout = Duration::from_secs(timeout_secs);
 
     let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,

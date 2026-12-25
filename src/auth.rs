@@ -13,13 +13,14 @@ use subtle::ConstantTimeEq;
 type HmacSha256 = Hmac<Sha256>;
 
 const COOKIE_NAME: &str = "egress_session";
-const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+const DEFAULT_SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct AuthConfig {
     password_hash: Option<[u8; 32]>,
     signing_key: [u8; 32],
     cookie_secure: bool,
+    session_ttl_secs: i64,
 }
 
 impl AuthConfig {
@@ -27,6 +28,20 @@ impl AuthConfig {
         app_password: Option<&str>,
         session_secret: Option<&str>,
         cookie_secure: bool,
+    ) -> Self {
+        Self::with_ttl(
+            app_password,
+            session_secret,
+            cookie_secure,
+            DEFAULT_SESSION_TTL_SECS,
+        )
+    }
+
+    pub fn with_ttl(
+        app_password: Option<&str>,
+        session_secret: Option<&str>,
+        cookie_secure: bool,
+        session_ttl_secs: i64,
     ) -> Self {
         let password_hash = app_password
             .filter(|p| !p.is_empty())
@@ -45,6 +60,7 @@ impl AuthConfig {
             password_hash,
             signing_key,
             cookie_secure,
+            session_ttl_secs: session_ttl_secs.max(60),
         }
     }
 
@@ -61,12 +77,13 @@ impl AuthConfig {
     }
 
     pub fn issue_session_cookie(&self) -> String {
-        let exp = Utc::now().timestamp() + SESSION_TTL_SECS;
+        let ttl = self.session_ttl_secs;
+        let exp = Utc::now().timestamp() + ttl;
         let sig = self.sign(exp);
         let sig_hex = hex::encode(sig);
         let secure = if self.cookie_secure { "; Secure" } else { "" };
         format!(
-            "{COOKIE_NAME}={exp}.{sig_hex}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure}"
+            "{COOKIE_NAME}={exp}.{sig_hex}; HttpOnly; SameSite=Lax; Path=/; Max-Age={ttl}{secure}"
         )
     }
 

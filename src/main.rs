@@ -78,10 +78,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let auth = AuthConfig::new(
+    let auth = AuthConfig::with_ttl(
         cfg.app_password.as_deref(),
         cfg.session_secret.as_deref(),
         cfg.cookie_secure,
+        cfg.session_ttl_secs,
     );
 
     // Persisted UI settings override env defaults when present.
@@ -105,6 +106,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         audit_mode,
         http_ports = ?cfg.allowed_http_ports,
         connect_ports = ?cfg.allowed_connect_ports,
+        max_concurrent_connections = cfg.max_concurrent_connections,
+        header_timeout_secs = cfg.proxy_header_timeout.map(|d| d.as_secs()).unwrap_or(0),
+        tunnel_idle_timeout_secs = cfg.proxy_tunnel_idle_timeout.map(|d| d.as_secs()).unwrap_or(0),
+        shutdown_drain_secs = cfg.proxy_shutdown_drain.as_secs(),
         "effective proxy policy loaded"
     );
 
@@ -122,6 +127,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         resolver,
         RuntimeOptions {
             rdns_ttl: cfg.rdns_ttl,
+            rdns_timeout: cfg.rdns_timeout,
+            rdns_cache_max_entries: cfg.rdns_cache_max_entries,
+            max_concurrent_connections: cfg.max_concurrent_connections,
+            header_timeout: cfg.proxy_header_timeout,
+            tunnel_idle_timeout: cfg.proxy_tunnel_idle_timeout,
+            shutdown_drain_timeout: cfg.proxy_shutdown_drain,
+            sse_keepalive: cfg.sse_keepalive,
             audit_mode,
             normalize_compose_names: cfg.normalize_compose_names,
             metrics_public: cfg.metrics_public,

@@ -47,6 +47,11 @@ pub struct AppState {
     pub metrics_public: bool,
     pub allowed_http_ports: Vec<u16>,
     pub allowed_connect_ports: Vec<u16>,
+    pub max_concurrent_connections: usize,
+    pub header_timeout: Option<Duration>,
+    pub tunnel_idle_timeout: Option<Duration>,
+    pub shutdown_drain_timeout: Duration,
+    pub sse_keepalive: Duration,
 }
 
 impl AppState {
@@ -230,11 +235,7 @@ async fn api_events(
         Err(_) => None,
     });
 
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    )
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(state.sse_keepalive).text("ping"))
 }
 
 #[derive(Deserialize)]
@@ -294,6 +295,11 @@ fn settings_json(state: &AppState) -> serde_json::Value {
         "metrics_public": state.metrics_public,
         "allowed_http_ports": state.allowed_http_ports,
         "allowed_connect_ports": state.allowed_connect_ports,
+        "max_concurrent_connections": state.max_concurrent_connections,
+        "proxy_header_timeout_secs": state.header_timeout.map(|d| d.as_secs()).unwrap_or(0),
+        "proxy_tunnel_idle_timeout_secs": state.tunnel_idle_timeout.map(|d| d.as_secs()).unwrap_or(0),
+        "proxy_shutdown_drain_secs": state.shutdown_drain_timeout.as_secs(),
+        "sse_keepalive_secs": state.sse_keepalive.as_secs(),
     })
 }
 
