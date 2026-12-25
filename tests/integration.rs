@@ -1,0 +1,492 @@
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use egress_guard::admin::{build_router, serve_admin};
+use egress_guard::auth::AuthConfig;
+use egress_guard::db::{Database, LogFilter};
+use egress_guard::init_state;
+use egress_guard::proxy::serve_proxy;
+use egress_guard::ssrf::{DnsResolver, ProxyPolicy, ResolveFuture};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+struct MapResolver {
+    records: HashMap<String, Vec<SocketAddr>>,
+}
+
+impl DnsResolver for MapResolver {
+    fn resolve<'a>(&'a self, host: &'a str, _port: u16) -> ResolveFuture<'a> {
+        let res = self.records.get(host).cloned();
+        Box::pin(async move {
+            res.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "host not in test resolver")
+            })
+        })
+    }
+}
+
+async fn start_mock_http_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    req_text.len(),
+                    req_text
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    addr
+}
+
+async fn start_mock_echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    addr
+}
+
+async fn send_raw_http(proxy_addr: SocketAddr, req: &str) -> String {
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    stream.read_to_string(&mut out).await.unwrap();
+    out
+}
+
+#[tokio::test]
+async fn http_proxy_forwards_strips_headers_and_hot_reloads() {
+    let upstream = start_mock_http_server().await;
+    let mut records = HashMap::new();
+    records.insert("api.example.com".to_string(), vec![upstream]);
+
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    let auth = AuthConfig::new(None, Some("test-secret"), false);
+    let policy = ProxyPolicy::for_testing(vec![upstream.port()], vec![upstream.port()], false);
+    let resolver = Arc::new(MapResolver { records });
+
+    let (app_state, proxy_ctx) =
+        init_state(db.clone(), auth, policy, resolver, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let proxy_task = tokio::spawn(serve_proxy(proxy_listener, proxy_ctx, shutdown_rx.clone()));
+    let admin_task = tokio::spawn(serve_admin(admin_listener, app_state, shutdown_rx));
+
+    // 1. Denied initially (deny-by-default)
+    let req = format!(
+        "GET http://api.example.com:{}/hello HTTP/1.1\r\nHost: api.example.com:{}\r\nProxy-Authorization: Basic secret\r\nProxy-Connection: keep-alive\r\nConnection: close\r\n\r\n",
+        upstream.port(),
+        upstream.port()
+    );
+    let denied_resp = send_raw_http(proxy_addr, &req).await;
+    assert!(
+        denied_resp.starts_with("HTTP/1.1 403"),
+        "expected 403, got: {denied_resp}"
+    );
+
+    // 2. Add rule via Admin API (hot reload, zero restart)
+    let mut admin_stream = TcpStream::connect(admin_addr).await.unwrap();
+    let body = json!({ "pattern": ".example.com", "scope": "global", "note": "test" }).to_string();
+    let add_req = format!(
+        "POST /api/allowlist HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    admin_stream.write_all(add_req.as_bytes()).await.unwrap();
+    let mut add_resp = String::new();
+    admin_stream.read_to_string(&mut add_resp).await.unwrap();
+    assert!(
+        add_resp.starts_with("HTTP/1.1 201"),
+        "expected 201, got: {add_resp}"
+    );
+    let rule_json: Value =
+        serde_json::from_str(add_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let rule_id = rule_json["id"].as_i64().unwrap();
+
+    // 3. Same request now succeeds and strips proxy headers without adding X-Forwarded-For / Via
+    let allowed_resp = send_raw_http(proxy_addr, &req).await;
+    assert!(
+        allowed_resp.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {allowed_resp}"
+    );
+    let echoed = allowed_resp.to_ascii_lowercase();
+    assert!(
+        !echoed.contains("proxy-authorization"),
+        "Proxy-Authorization leaked: {allowed_resp}"
+    );
+    assert!(
+        !echoed.contains("proxy-connection"),
+        "Proxy-Connection leaked: {allowed_resp}"
+    );
+    assert!(
+        !echoed.contains("x-forwarded-for"),
+        "X-Forwarded-For must not be added: {allowed_resp}"
+    );
+    assert!(
+        !echoed.contains("\nvia:"),
+        "Via must not be added: {allowed_resp}"
+    );
+    assert!(
+        allowed_resp.contains("GET /hello HTTP/1.1"),
+        "expected origin-form path: {allowed_resp}"
+    );
+
+    // 4. Disable rule via PATCH -> immediately denied again
+    let mut patch_stream = TcpStream::connect(admin_addr).await.unwrap();
+    let patch_body = json!({ "enabled": false }).to_string();
+    let patch_req = format!(
+        "PATCH /api/allowlist/{rule_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        patch_body.len(),
+        patch_body
+    );
+    patch_stream.write_all(patch_req.as_bytes()).await.unwrap();
+    let mut patch_resp = String::new();
+    patch_stream.read_to_string(&mut patch_resp).await.unwrap();
+    assert!(patch_resp.starts_with("HTTP/1.1 200"));
+
+    let denied_again = send_raw_http(proxy_addr, &req).await;
+    assert!(denied_again.starts_with("HTTP/1.1 403"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::join!(proxy_task, admin_task);
+}
+
+#[tokio::test]
+async fn connect_tunnel_and_byte_counting() {
+    let echo = start_mock_echo_server().await;
+    let mut records = HashMap::new();
+    records.insert("tunnel.example.com".to_string(), vec![echo]);
+
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    db.insert_allowlist(
+        "tunnel.example.com".to_string(),
+        "global".to_string(),
+        "echo".to_string(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let auth = AuthConfig::new(None, Some("test-secret"), false);
+    let policy = ProxyPolicy::for_testing(vec![80, 443], vec![echo.port()], false);
+    let resolver = Arc::new(MapResolver { records });
+
+    let (app_state, proxy_ctx) =
+        init_state(db.clone(), auth, policy, resolver, Duration::from_secs(5))
+            .await
+            .unwrap();
+    let _ = app_state;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(serve_proxy(listener, proxy_ctx, shutdown_rx));
+
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let connect_req = format!(
+        "CONNECT tunnel.example.com:{} HTTP/1.1\r\nHost: tunnel.example.com:{}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    stream.write_all(connect_req.as_bytes()).await.unwrap();
+
+    let mut hdr_buf = vec![0u8; 256];
+    let n = stream.read(&mut hdr_buf).await.unwrap();
+    let hdr = String::from_utf8_lossy(&hdr_buf[..n]);
+    assert!(
+        hdr.starts_with("HTTP/1.1 200"),
+        "expected 200 OK, got: {hdr}"
+    );
+
+    let payload = b"hello-secure-tunnel";
+    stream.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, payload);
+
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let logs = db
+        .query_logs(LogFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.items.len(), 1);
+    assert_eq!(logs.items[0].decision, "ALLOWED");
+    assert_eq!(logs.items[0].bytes_sent, payload.len() as i64);
+    assert_eq!(logs.items[0].bytes_received, payload.len() as i64);
+
+    let _ = shutdown_tx.send(true);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn strict_policy_blocks_ssrf_and_disallowed_ports_even_when_allowlisted() {
+    let mut records = HashMap::new();
+    records.insert(
+        "internal.example.com".to_string(),
+        vec!["127.0.0.1:443".parse().unwrap()],
+    );
+    records.insert(
+        "tailscale.example.com".to_string(),
+        vec!["100.64.0.5:443".parse().unwrap()],
+    );
+    records.insert(
+        "mapped.example.com".to_string(),
+        vec!["[::ffff:169.254.169.254]:80".parse().unwrap()],
+    );
+
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    db.insert_allowlist(
+        ".example.com".to_string(),
+        "global".to_string(),
+        "".to_string(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let auth = AuthConfig::new(None, Some("test-secret"), false);
+    let policy = ProxyPolicy::strict(Duration::from_secs(2));
+    let resolver = Arc::new(MapResolver { records });
+
+    let (_app_state, proxy_ctx) =
+        init_state(db.clone(), auth, policy, resolver, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(serve_proxy(listener, proxy_ctx, shutdown_rx));
+
+    // Port denied: CONNECT to port 80
+    let r1 = send_raw_http(
+        proxy_addr,
+        "CONNECT internal.example.com:80 HTTP/1.1\r\nHost: internal.example.com:80\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r1.starts_with("HTTP/1.1 403"));
+    assert!(r1.contains("port_denied"));
+
+    // Port denied: HTTP to port 8080
+    let r2 = send_raw_http(
+        proxy_addr,
+        "GET http://internal.example.com:8080/ HTTP/1.1\r\nHost: internal.example.com:8080\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r2.starts_with("HTTP/1.1 403"));
+    assert!(r2.contains("port_denied"));
+
+    // SSRF blocked: loopback via allowlisted domain
+    let r3 = send_raw_http(
+        proxy_addr,
+        "CONNECT internal.example.com:443 HTTP/1.1\r\nHost: internal.example.com:443\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r3.starts_with("HTTP/1.1 403"));
+    assert!(r3.contains("private_ip_blocked"));
+
+    // SSRF blocked: Tailscale CGNAT IPv4 via allowlisted domain
+    let r4 = send_raw_http(
+        proxy_addr,
+        "CONNECT tailscale.example.com:443 HTTP/1.1\r\nHost: tailscale.example.com:443\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r4.starts_with("HTTP/1.1 403"));
+    assert!(r4.contains("private_ip_blocked"));
+
+    // SSRF blocked: IPv4-mapped IPv6 cloud metadata
+    let r5 = send_raw_http(
+        proxy_addr,
+        "GET http://mapped.example.com/latest/meta-data/ HTTP/1.1\r\nHost: mapped.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r5.starts_with("HTTP/1.1 403"));
+    assert!(r5.contains("private_ip_blocked"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn auth_middleware_enforces_signed_cookie_and_ignores_forwarded_user() {
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    let auth = AuthConfig::new(Some("my-strong-password"), Some("fixed-key"), false);
+    let policy = ProxyPolicy::strict(Duration::from_secs(2));
+    let resolver = Arc::new(MapResolver {
+        records: HashMap::new(),
+    });
+
+    let (app_state, _proxy_ctx) = init_state(db, auth, policy, resolver, Duration::from_secs(5))
+        .await
+        .unwrap();
+    app_state
+        .proxy_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let app = build_router(app_state);
+
+    // 1. /api/health is public
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 2. Unauthenticated API access returns 401
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/logs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Spoofed X-Forwarded-User header is ignored -> still 401
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/allowlist")
+                .header("x-forwarded-user", "admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Wrong password -> 401
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "password": "wrong" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Correct password -> 200 with HttpOnly SameSite=Lax cookie
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "password": "my-strong-password" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let set_cookie = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // 6. Authenticated request succeeds
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/logs")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let json_val: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(json_val["total"], 0);
+
+    // 7. Tampered cookie returns 401
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/logs")
+                .header(header::COOKIE, format!("{cookie_pair}deadbeef"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}

@@ -1,0 +1,106 @@
+# egress-guard
+
+Lightweight, hardened, self-hosted HTTP/HTTPS forward egress proxy with an embedded Web UI for live traffic monitoring and one-click domain allowlist management.
+
+Written in Rust and packaged as a minimal static multi-arch image (`ghcr.io/kevindiu/egress-guard`, `linux/amd64` + `linux/arm64`) on `distroless/static:nonroot`.
+
+## Features
+
+- **Deny-by-default forward proxy** (`:3128`) supporting HTTP and HTTPS `CONNECT` tunneling with hot-reloaded allowlist rules (zero restarts).
+- **Exact & wildcard matching**: `api.telegram.org` (exact) and `.openai.com` (matches both `openai.com` and `*.openai.com`), scoped globally or per source app name / IP / CIDR.
+- **Strict SSRF & DNS-rebinding protection**: resolves hostnames before dialing, validates **every** resolved IP (unwrapping IPv4-mapped IPv6 and checking NAT64), and dials the validated `SocketAddr` directly. Always blocks loopback, RFC1918, link-local, CGNAT/Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), ULA, unspecified, and multicast ranges — even if a domain is allowlisted.
+- **Port restrictions**: HTTP restricted to `80`/`443`; `CONNECT` restricted to `443`.
+- **Header hygiene**: strips `Proxy-Authorization`, `Proxy-Connection`, and hop-by-hop headers; never adds `X-Forwarded-For` or `Via`.
+- **Embedded Admin Web UI & API** (`:8087`): live SSE traffic stream, paginated history with filters, one-click exact/wildcard Allow from denied rows, allowlist CRUD + plain-text import/export, and manual IP/CIDR source labels on top of Docker reverse DNS.
+- **Authentication**: constant-time `APP_PASSWORD` verification + HMAC-SHA256 signed `HttpOnly; SameSite=Lax` session cookies. Never trusts spoofable headers like `X-Forwarded-User`.
+- **Hardened SQLite storage**: statically bundled `rusqlite` using `PRAGMA journal_mode=DELETE` (safe on OrbStack/macOS `virtiofs`), automatic log pruning, and built-in `egress-guard healthcheck` subcommand for `distroless`/`scratch` containers.
+
+## Docker Compose Example
+
+> **Note:** `gcr.io/distroless/static-debian12:nonroot` runs as UID/GID `65532:65532`. Ensure your `/data` bind mount or volume is writable by UID `65532`.
+
+```yaml
+services:
+  egress-guard:
+    image: ghcr.io/kevindiu/egress-guard:latest
+    container_name: egress-guard
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 128m
+    environment:
+      APP_PASSWORD: "${EGRESS_GUARD_PASSWORD}"
+      # SESSION_SECRET: "${EGRESS_GUARD_SESSION_SECRET}" # optional; random if unset
+      # COOKIE_SECURE: "true"                            # enable behind HTTPS reverse proxy
+      ALLOWLIST_SEED_FILE: /config/allowlist-seed.txt
+      LOG_RETENTION_ROWS: "10000"
+    volumes:
+      - ./data:/data
+      - ./allowlist-seed.txt:/config/allowlist-seed.txt:ro
+    networks:
+      - egress_internal # internal: true for app containers
+      - egress_wan      # internet access for egress-guard only
+      - admin_proxy     # Caddy / Tailscale Serve reaching :8087
+
+  hermes:
+    image: your-app:latest
+    environment:
+      HTTP_PROXY: http://egress-guard:3128
+      HTTPS_PROXY: http://egress-guard:3128
+      NO_PROXY: localhost,127.0.0.1
+    networks:
+      - egress_internal
+
+networks:
+  egress_internal:
+    internal: true
+  egress_wan:
+  admin_proxy:
+    internal: true
+```
+
+### Seed File Format (`ALLOWLIST_SEED_FILE`)
+
+Seeded only on first startup when the SQLite allowlist table is empty:
+
+```text
+# comments and blank lines are ignored
+api.telegram.org
+.openai.com # optional note
+.github.com rclone-manager # scoped to container name
+```
+
+## Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PROXY_BIND` | `0.0.0.0` | Bind address for forward proxy |
+| `PROXY_PORT` | `3128` | Listen port for forward proxy |
+| `ADMIN_BIND` | `0.0.0.0` | Bind address for Admin Web UI & API |
+| `ADMIN_PORT` | `8087` | Listen port for Admin Web UI & API |
+| `DB_PATH` | `/data/egress-guard.db` | SQLite database file path |
+| `APP_PASSWORD` | *(unset)* | Password protecting UI/API (logs loud warning if unset) |
+| `SESSION_SECRET` | *(random)* | Secret for HMAC-SHA256 session cookies (ephemeral if unset) |
+| `COOKIE_SECURE` | `false` | Add `Secure` attribute to session cookie |
+| `ALLOWLIST_SEED_FILE` | *(unset)* | Optional read-only plain-text seed file loaded when DB is empty |
+| `LOG_RETENTION_ROWS` | `10000` | Maximum traffic log rows retained in SQLite |
+| `RDNS_TTL_SECS` | `60` | Cache TTL for reverse DNS source identification |
+| `PROXY_CONNECT_TIMEOUT_SECS` | `10` | DNS resolution and upstream TCP connect timeout |
+| `RUST_LOG` | `info` | Tracing log filter (`error`, `warn`, `info`, `debug`) |
+
+## Local Development & Testing
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Build the container image:
+
+```bash
+docker build -t egress-guard:local .
+```

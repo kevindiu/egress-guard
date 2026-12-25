@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>egress-guard</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-badge">eg</span>
+        <span class="brand-title">egress-guard</span>
+      </div>
+      <span id="live-indicator" class="status-pill status-connecting">
+        <span class="dot"></span>
+        <span id="live-text">Connecting</span>
+      </span>
+    </div>
+
+    <div class="stats-strip">
+      <div class="stat">
+        <span class="stat-label">Allowed</span>
+        <span id="stat-allowed" class="stat-value text-allow">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Denied</span>
+        <span id="stat-denied" class="stat-value text-deny">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Active Rules</span>
+        <span id="stat-rules" class="stat-value">0</span>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <button id="theme-toggle" class="btn btn-ghost btn-sm" title="Toggle theme">Theme</button>
+      <button id="logout-btn" class="btn btn-ghost btn-sm" hidden>Logout</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="traffic" role="tab">Live Traffic</button>
+    <button class="tab" data-tab="allowlist" role="tab">Allowlist</button>
+    <button class="tab" data-tab="sources" role="tab">Source Labels</button>
+  </nav>
+
+  <main class="container">
+    <!-- Live Traffic Tab -->
+    <section id="tab-traffic" class="tab-panel active">
+      <div class="toolbar">
+        <div class="pill-group" id="decision-filters">
+          <button class="pill active" data-decision="">All</button>
+          <button class="pill" data-decision="DENIED">Denied</button>
+          <button class="pill" data-decision="ALLOWED">Allowed</button>
+        </div>
+
+        <select id="source-filter" aria-label="Filter by source app">
+          <option value="">All sources</option>
+        </select>
+
+        <input
+          id="traffic-search"
+          type="search"
+          placeholder="Search domain, source, or reason..."
+          aria-label="Search traffic logs"
+        />
+
+        <div class="toolbar-actions">
+          <button id="pause-btn" class="btn btn-secondary btn-sm">Pause</button>
+          <button id="refresh-traffic-btn" class="btn btn-secondary btn-sm">Refresh</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Source</th>
+              <th>Target</th>
+              <th>Method</th>
+              <th>Decision</th>
+              <th class="num">Bytes</th>
+              <th class="num">Duration</th>
+              <th>Quick Action</th>
+            </tr>
+          </thead>
+          <tbody id="traffic-tbody"></tbody>
+        </table>
+        <div id="traffic-empty" class="empty-state" hidden>No matching traffic entries yet.</div>
+      </div>
+
+      <div class="pagination-bar">
+        <span id="traffic-count" class="muted"></span>
+        <button id="load-more-btn" class="btn btn-secondary btn-sm" hidden>Load more</button>
+      </div>
+    </section>
+
+    <!-- Allowlist Tab -->
+    <section id="tab-allowlist" class="tab-panel" hidden>
+      <form id="add-rule-form" class="card form-grid">
+        <div class="field">
+          <label for="rule-pattern">Domain Pattern</label>
+          <input id="rule-pattern" type="text" required placeholder="api.openai.com or .openai.com" />
+        </div>
+        <div class="field">
+          <label for="rule-scope">Scope</label>
+          <input id="rule-scope" type="text" value="global" placeholder="global, hermes, or CIDR" />
+        </div>
+        <div class="field field-wide">
+          <label for="rule-note">Note</label>
+          <input id="rule-note" type="text" placeholder="Optional description" />
+        </div>
+        <div class="field field-btn">
+          <button type="submit" class="btn btn-primary">Add Rule</button>
+        </div>
+      </form>
+
+      <div class="toolbar">
+        <input id="allowlist-search" type="search" placeholder="Filter rules..." />
+        <div class="toolbar-actions">
+          <button id="open-import-btn" class="btn btn-secondary btn-sm">Import</button>
+          <a href="/api/allowlist/export" class="btn btn-secondary btn-sm">Export</a>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Enabled</th>
+              <th>Pattern</th>
+              <th>Scope</th>
+              <th>Note</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="allowlist-tbody"></tbody>
+        </table>
+        <div id="allowlist-empty" class="empty-state" hidden>No allowlist rules configured. All egress traffic is denied by default.</div>
+      </div>
+    </section>
+
+    <!-- Source Labels Tab -->
+    <section id="tab-sources" class="tab-panel" hidden>
+      <p class="card info-card muted">
+        egress-guard automatically resolves Docker container names via reverse DNS (with short TTL caching).
+        Add manual IP or CIDR overrides below when static labels are preferred. Longer CIDR prefixes take precedence.
+      </p>
+
+      <form id="add-source-form" class="card form-grid">
+        <div class="field">
+          <label for="source-cidr">IP or CIDR</label>
+          <input id="source-cidr" type="text" required placeholder="172.20.0.5 or 172.20.0.0/24" />
+        </div>
+        <div class="field">
+          <label for="source-label">Label</label>
+          <input id="source-label" type="text" required placeholder="hermes" />
+        </div>
+        <div class="field field-wide">
+          <label for="source-note">Note</label>
+          <input id="source-note" type="text" placeholder="Optional description" />
+        </div>
+        <div class="field field-btn">
+          <button type="submit" class="btn btn-primary">Add Label</button>
+        </div>
+      </form>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>IP / CIDR</th>
+              <th>Label</th>
+              <th>Note</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="sources-tbody"></tbody>
+        </table>
+        <div id="sources-empty" class="empty-state" hidden>No manual IP/CIDR label overrides.</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Import Modal -->
+  <div id="import-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Import Allowlist</h2>
+        <button id="close-import-btn" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <p class="muted">One entry per line: <code>domain [scope] [# note]</code>. Leading dot (<code>.openai.com</code>) matches root and subdomains.</p>
+      <input id="import-file" type="file" accept=".txt,text/plain" />
+      <textarea id="import-text" rows="10" placeholder="api.telegram.org # Telegram bot&#10;.openai.com hermes # LLM API"></textarea>
+      <div class="modal-footer">
+        <button id="submit-import-btn" class="btn btn-primary">Import Entries</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Rule Modal -->
+  <div id="edit-modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Edit Allowlist Rule</h2>
+        <button id="close-edit-btn" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <form id="edit-rule-form" class="modal-form">
+        <input id="edit-id" type="hidden" />
+        <label for="edit-pattern">Domain Pattern</label>
+        <input id="edit-pattern" type="text" required />
+        <label for="edit-scope">Scope</label>
+        <input id="edit-scope" type="text" required />
+        <label for="edit-note">Note</label>
+        <input id="edit-note" type="text" />
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign in — egress-guard</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="login-header">
+      <div class="brand-badge">eg</div>
+      <h1>egress-guard</h1>
+      <p class="muted">Forward egress proxy administration</p>
+    </div>
+    <form id="login-form" autocomplete="off">
+      <label for="password">Password</label>
+      <input
+        id="password"
+        name="password"
+        type="password"
+        required
+        autofocus
+        placeholder="Enter admin password"
+      />
+      <p id="login-error" class="error-text" hidden></p>
+      <button type="submit" class="btn btn-primary btn-block" id="login-btn">Sign in</button>
+    </form>
+  </main>
+  <script>
+    (function () {
+      const saved = localStorage.getItem("eg_theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.dataset.theme = saved;
+      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        document.documentElement.dataset.theme = "light";
+      }
+
+      const form = document.getElementById("login-form");
+      const errEl = document.getElementById("login-error");
+      const btn = document.getElementById("login-btn");
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errEl.hidden = true;
+        btn.disabled = true;
+        const password = document.getElementById("password").value;
+        try {
+          const res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password }),
+          });
+          if (res.ok) {
+            window.location.href = "/";
+          } else {
+            const data = await res.json().catch(() => ({}));
+            errEl.textContent = data.error || "Invalid password";
+            errEl.hidden = false;
+          }
+        } catch {
+          errEl.textContent = "Network error. Please retry.";
+          errEl.hidden = false;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
