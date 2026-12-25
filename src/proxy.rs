@@ -35,6 +35,24 @@ pub struct ProxyContext {
     pub policy: ProxyPolicy,
     pub resolver: Arc<dyn DnsResolver>,
     pub ready: Arc<AtomicBool>,
+    pub audit_mode: Arc<AtomicBool>,
+    pub active_connections: Arc<AtomicU64>,
+    pub active_tunnels: Arc<AtomicU64>,
+}
+
+struct ActiveGaugeGuard(Arc<AtomicU64>);
+
+impl ActiveGaugeGuard {
+    fn acquire(counter: Arc<AtomicU64>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveGaugeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Runs the HTTP/HTTPS forward proxy accept loop until `shutdown` fires.
@@ -94,6 +112,7 @@ async fn handle_client_connection(
     ctx: ProxyContext,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let _conn_guard = ActiveGaugeGuard::acquire(ctx.active_connections.clone());
     let io = TokioIo::new(stream);
     let service = service_fn(move |req| {
         let ctx = ctx.clone();
@@ -212,7 +231,12 @@ async fn handle_connect(
         return text_response(StatusCode::FORBIDDEN, "port_denied\n");
     }
 
-    if !ctx.allowlist.is_allowed(&host, client_ip, &source_name) {
+    let allowlist_allowed = ctx.allowlist.is_allowed(&host, client_ip, &source_name);
+    let (decision, reason) = if allowlist_allowed {
+        ("ALLOWED", "allowlist_match")
+    } else if ctx.audit_mode.load(Ordering::Acquire) {
+        ("WOULD_DENY", "audit_not_in_allowlist")
+    } else {
         emit_log(
             &ctx,
             NewTrafficLog {
@@ -231,7 +255,7 @@ async fn handle_connect(
         )
         .await;
         return text_response(StatusCode::FORBIDDEN, "not_in_allowlist\n");
-    }
+    };
 
     let (mut upstream, _addr) =
         match resolve_and_dial(&host, port, &ctx.policy, ctx.resolver.as_ref()).await {
@@ -267,8 +291,8 @@ async fn handle_connect(
             method: "CONNECT".to_string(),
             target_host: host.clone(),
             target_port: port,
-            decision: "ALLOWED".to_string(),
-            reason: "allowlist_match".to_string(),
+            decision: decision.to_string(),
+            reason: reason.to_string(),
             status_code: Some(StatusCode::OK.as_u16()),
             bytes_sent: 0,
             bytes_received: 0,
@@ -282,6 +306,7 @@ async fn handle_connect(
     let ctx_clone = ctx.clone();
 
     tokio::spawn(async move {
+        let _tunnel_guard = ActiveGaugeGuard::acquire(ctx_clone.active_tunnels.clone());
         match upgrade_fut.await {
             Ok(upgraded) => {
                 let mut client_io = TokioIo::new(upgraded);
@@ -394,7 +419,12 @@ async fn handle_http(
         return text_response(StatusCode::FORBIDDEN, "port_denied\n");
     }
 
-    if !ctx.allowlist.is_allowed(&host, client_ip, &source_name) {
+    let allowlist_allowed = ctx.allowlist.is_allowed(&host, client_ip, &source_name);
+    let (decision, reason) = if allowlist_allowed {
+        ("ALLOWED", "allowlist_match")
+    } else if ctx.audit_mode.load(Ordering::Acquire) {
+        ("WOULD_DENY", "audit_not_in_allowlist")
+    } else {
         emit_log(
             &ctx,
             NewTrafficLog {
@@ -413,7 +443,7 @@ async fn handle_http(
         )
         .await;
         return text_response(StatusCode::FORBIDDEN, "not_in_allowlist\n");
-    }
+    };
 
     let (upstream, _addr) =
         match resolve_and_dial(&host, port, &ctx.policy, ctx.resolver.as_ref()).await {
@@ -520,8 +550,8 @@ async fn handle_http(
             method: method_str,
             target_host: host,
             target_port: port,
-            decision: "ALLOWED".to_string(),
-            reason: "allowlist_match".to_string(),
+            decision: decision.to_string(),
+            reason: reason.to_string(),
             status_code: Some(status_code),
             bytes_sent: bytes_sent.load(Ordering::Relaxed),
             bytes_received: bytes_received.load(Ordering::Relaxed),

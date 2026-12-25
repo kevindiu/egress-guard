@@ -490,3 +490,164 @@ async fn auth_middleware_enforces_signed_cookie_and_ignores_forwarded_user() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn audit_mode_metrics_export_and_clear_logs() {
+    let upstream = start_mock_http_server().await;
+    let mut records = HashMap::new();
+    records.insert("newapp.example.com".to_string(), vec![upstream]);
+
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    let auth = AuthConfig::new(None, Some("test-secret"), false);
+    let policy = ProxyPolicy::for_testing(vec![upstream.port()], vec![upstream.port()], false);
+    let resolver = Arc::new(MapResolver { records });
+
+    let (app_state, proxy_ctx) = egress_guard::init_state_with_options(
+        db.clone(),
+        auth,
+        policy,
+        resolver,
+        egress_guard::RuntimeOptions {
+            audit_mode: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let proxy_task = tokio::spawn(serve_proxy(proxy_listener, proxy_ctx, shutdown_rx));
+
+    // 1. In audit mode, unallowlisted domain is allowed through and logged as WOULD_DENY
+    let req = format!(
+        "GET http://newapp.example.com:{}/audit HTTP/1.1\r\nHost: newapp.example.com:{}\r\nConnection: close\r\n\r\n",
+        upstream.port(),
+        upstream.port()
+    );
+    let resp = send_raw_http(proxy_addr, &req).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "expected 200 in audit mode: {resp}"
+    );
+
+    // 2. Port restriction remains strictly enforced even in audit mode
+    let port_denied = send_raw_http(
+        proxy_addr,
+        "GET http://newapp.example.com:9999/ HTTP/1.1\r\nHost: newapp.example.com:9999\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(port_denied.starts_with("HTTP/1.1 403"));
+    assert!(port_denied.contains("port_denied"));
+
+    let app = build_router(app_state);
+
+    // 3. Stats include total_would_deny and audit_mode=true
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let stats: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(stats["audit_mode"], true);
+    assert_eq!(stats["total_would_deny"], 1);
+    assert_eq!(stats["total_denied"], 1);
+
+    // 4. Prometheus metrics endpoint returns expected gauges/counters
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let metrics_text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(metrics_text.contains("egress_guard_up 1"));
+    assert!(metrics_text.contains("egress_guard_audit_mode 1"));
+    assert!(metrics_text.contains(
+        "egress_guard_requests_total{decision=\"WOULD_DENY\",reason=\"audit_not_in_allowlist\"} 1"
+    ));
+
+    // 5. Log export works in both CSV and JSON
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/logs/export?format=csv&decision=WOULD_DENY")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let csv =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(csv.contains("newapp.example.com"));
+    assert!(csv.contains("WOULD_DENY"));
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/logs/export?format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json_rows: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(json_rows.as_array().unwrap().len(), 2);
+
+    // 6. Live-toggle audit_mode off -> immediately blocks unallowlisted domain with 403
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "audit_mode": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let strict_resp = send_raw_http(proxy_addr, &req).await;
+    assert!(strict_resp.starts_with("HTTP/1.1 403"));
+    assert!(strict_resp.contains("not_in_allowlist"));
+
+    // 7. Clear logs removes all rows
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/logs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cleared: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(cleared["deleted"], 3);
+
+    let _ = shutdown_tx.send(true);
+    let _ = proxy_task.await;
+}

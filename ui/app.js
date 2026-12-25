@@ -13,6 +13,7 @@
     searchQuery: "",
     allowlistSearch: "",
     paused: false,
+    auditMode: false,
     sse: null,
   };
 
@@ -114,9 +115,22 @@
       document.getElementById("stat-allowed").textContent = String(stats.total_allowed);
       document.getElementById("stat-denied").textContent = String(stats.total_denied);
       document.getElementById("stat-rules").textContent = String(stats.active_rules);
+      const wouldDeny = Number(stats.total_would_deny) || 0;
+      document.getElementById("stat-would-deny").textContent = String(wouldDeny);
+      document.getElementById("stat-would-deny-wrap").hidden = wouldDeny === 0 && !stats.audit_mode;
+      applyAuditModeUI(Boolean(stats.audit_mode));
     } catch {
       // ignore transient errors
     }
+  }
+
+  function applyAuditModeUI(enabled) {
+    state.auditMode = enabled;
+    const btn = document.getElementById("audit-toggle");
+    const banner = document.getElementById("audit-banner");
+    btn.textContent = enabled ? "Audit: On" : "Audit: Off";
+    btn.classList.toggle("btn-audit-on", enabled);
+    banner.hidden = !enabled;
   }
 
   // Auth status
@@ -263,7 +277,10 @@
 
     const tdDecision = document.createElement("td");
     const badge = document.createElement("span");
-    badge.className = `badge ${entry.decision === "ALLOWED" ? "badge-allowed" : "badge-denied"}`;
+    let badgeClass = "badge-denied";
+    if (entry.decision === "ALLOWED") badgeClass = "badge-allowed";
+    else if (entry.decision === "WOULD_DENY") badgeClass = "badge-audit";
+    badge.className = `badge ${badgeClass}`;
     badge.textContent = entry.decision;
     const reason = document.createElement("span");
     reason.className = "reason-text";
@@ -285,8 +302,12 @@
     tr.appendChild(tdDur);
 
     const tdAct = document.createElement("td");
-    if (entry.decision === "DENIED") {
-      if (entry.reason === "not_in_allowlist" && entry.target_host && !isIpLiteral(entry.target_host)) {
+    if (entry.decision === "DENIED" || entry.decision === "WOULD_DENY") {
+      const canQuickAllow =
+        (entry.reason === "not_in_allowlist" || entry.reason === "audit_not_in_allowlist") &&
+        entry.target_host &&
+        !isIpLiteral(entry.target_host);
+      if (canQuickAllow) {
         const wrap = document.createElement("div");
         wrap.className = "quick-actions";
 
@@ -602,6 +623,48 @@
     document.getElementById("refresh-traffic-btn").addEventListener("click", () => {
       loadLogs(false);
       loadStats();
+    });
+
+    document.getElementById("export-logs-btn").addEventListener("click", () => {
+      const params = new URLSearchParams();
+      params.set("format", "csv");
+      if (state.decisionFilter) params.set("decision", state.decisionFilter);
+      if (state.sourceFilter) params.set("source", state.sourceFilter);
+      if (state.searchQuery) params.set("search", state.searchQuery);
+      window.location.href = `/api/logs/export?${params.toString()}`;
+    });
+
+    document.getElementById("clear-logs-btn").addEventListener("click", async () => {
+      if (!confirm("Clear all traffic logs from SQLite? This cannot be undone.")) return;
+      try {
+        const res = await api("/api/logs", { method: "DELETE" });
+        toast(`Cleared ${res.deleted} log entries`, "success");
+        loadLogs(false);
+        loadStats();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    document.getElementById("audit-toggle").addEventListener("click", async () => {
+      const next = !state.auditMode;
+      try {
+        const res = await api("/api/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ audit_mode: next }),
+        });
+        applyAuditModeUI(Boolean(res.audit_mode));
+        loadStats();
+        toast(
+          res.audit_mode
+            ? "Audit Mode enabled (WOULD_DENY logged, SSRF/ports still blocked)"
+            : "Audit Mode disabled (strict allowlist enforcement active)",
+          "success"
+        );
+      } catch (err) {
+        toast(err.message, "error");
+      }
     });
 
     document.getElementById("load-more-btn").addEventListener("click", () => loadLogs(true));

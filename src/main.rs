@@ -4,9 +4,9 @@ use egress_guard::auth::AuthConfig;
 use egress_guard::config::Config;
 use egress_guard::db::Database;
 use egress_guard::healthcheck::run_healthcheck;
-use egress_guard::init_state;
 use egress_guard::proxy::serve_proxy;
 use egress_guard::ssrf::{ProxyPolicy, SystemDnsResolver};
+use egress_guard::{init_state_with_options, RuntimeOptions};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -40,6 +40,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("=====================================================================");
         warn!("WARNING: APP_PASSWORD is NOT set! Admin Web UI and API are OPEN!");
         warn!("Set APP_PASSWORD in your environment to require authentication.");
+        warn!("=====================================================================");
+    }
+
+    if cfg.audit_mode {
+        warn!("=====================================================================");
+        warn!("AUDIT_MODE is ENABLED: unallowlisted domains will be logged as");
+        warn!("WOULD_DENY and allowed through (SSRF & port blocks stay enforced).");
         warn!("=====================================================================");
     }
 
@@ -79,8 +86,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let policy = ProxyPolicy::strict(cfg.proxy_connect_timeout);
     let resolver = Arc::new(SystemDnsResolver);
 
-    let (app_state, proxy_ctx) =
-        init_state(db.clone(), auth, policy, resolver, cfg.rdns_ttl).await?;
+    let (app_state, proxy_ctx) = init_state_with_options(
+        db.clone(),
+        auth,
+        policy,
+        resolver,
+        RuntimeOptions {
+            rdns_ttl: cfg.rdns_ttl,
+            audit_mode: cfg.audit_mode,
+            normalize_compose_names: cfg.normalize_compose_names,
+            metrics_public: cfg.metrics_public,
+        },
+    )
+    .await?;
 
     let proxy_addr: SocketAddr = format!("{}:{}", cfg.proxy_bind, cfg.proxy_port).parse()?;
     let admin_addr: SocketAddr = format!("{}:{}", cfg.admin_bind, cfg.admin_port).parse()?;

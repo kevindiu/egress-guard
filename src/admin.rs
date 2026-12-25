@@ -17,7 +17,8 @@ use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -38,6 +39,10 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<TrafficLog>,
     pub auth: AuthConfig,
     pub proxy_ready: Arc<AtomicBool>,
+    pub audit_mode: Arc<AtomicBool>,
+    pub active_connections: Arc<AtomicU64>,
+    pub active_tunnels: Arc<AtomicU64>,
+    pub metrics_public: bool,
 }
 
 impl AppState {
@@ -55,12 +60,20 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let protected = Router::new()
+    let metrics_public = state.metrics_public;
+
+    let mut protected = Router::new()
         .route("/", get(serve_index))
         .route("/app.js", get(serve_app_js))
         .route("/api/events", get(api_events))
-        .route("/api/logs", get(api_logs))
+        .route("/api/logs", get(api_logs).delete(api_logs_clear))
+        .route("/api/logs/export", get(api_logs_export))
         .route("/api/stats", get(api_stats))
+        .route(
+            "/api/settings",
+            get(api_settings_get).patch(api_settings_update),
+        )
+        .route("/api/metrics", get(api_metrics))
         .route(
             "/api/allowlist",
             get(api_allowlist_list).post(api_allowlist_create),
@@ -75,21 +88,30 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sources",
             get(api_sources_list).post(api_sources_create),
         )
-        .route("/api/sources/{id}", delete(api_sources_delete))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ));
+        .route("/api/sources/{id}", delete(api_sources_delete));
 
-    Router::new()
+    if !metrics_public {
+        protected = protected.route("/metrics", get(api_metrics));
+    }
+
+    let protected = protected.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth_middleware,
+    ));
+
+    let mut public = Router::new()
         .route("/api/health", get(api_health))
         .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/logout", post(api_auth_logout))
         .route("/login", get(serve_login))
-        .route("/style.css", get(serve_style_css))
-        .merge(protected)
-        .with_state(state)
+        .route("/style.css", get(serve_style_css));
+
+    if metrics_public {
+        public = public.route("/metrics", get(api_metrics));
+    }
+
+    public.merge(protected).with_state(state)
 }
 
 pub async fn serve_admin(
@@ -236,10 +258,246 @@ async fn api_logs(State(state): State<AppState>, Query(query): Query<LogsQuery>)
 }
 
 async fn api_stats(State(state): State<AppState>) -> Response {
+    let audit_mode = state.audit_mode.load(Ordering::Acquire);
     match state.db.get_stats().await {
-        Ok(stats) => Json(stats).into_response(),
+        Ok(stats) => Json(json!({
+            "total_allowed": stats.total_allowed,
+            "total_denied": stats.total_denied,
+            "total_would_deny": stats.total_would_deny,
+            "active_rules": stats.active_rules,
+            "total_rules": stats.total_rules,
+            "distinct_sources": stats.distinct_sources,
+            "audit_mode": audit_mode,
+        }))
+        .into_response(),
         Err(e) => db_err_response(e),
     }
+}
+
+async fn api_settings_get(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "audit_mode": state.audit_mode.load(Ordering::Acquire),
+        "metrics_public": state.metrics_public,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateSettingsRequest {
+    audit_mode: Option<bool>,
+}
+
+async fn api_settings_update(
+    State(state): State<AppState>,
+    Json(payload): Json<UpdateSettingsRequest>,
+) -> Response {
+    if let Some(enabled) = payload.audit_mode {
+        state.audit_mode.store(enabled, Ordering::Release);
+        info!(audit_mode = enabled, "audit mode updated via admin API");
+    }
+    Json(json!({
+        "audit_mode": state.audit_mode.load(Ordering::Acquire),
+        "metrics_public": state.metrics_public,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ExportLogsQuery {
+    format: Option<String>,
+    decision: Option<String>,
+    source: Option<String>,
+    search: Option<String>,
+}
+
+async fn api_logs_export(
+    State(state): State<AppState>,
+    Query(query): Query<ExportLogsQuery>,
+) -> Response {
+    let filter = LogFilter {
+        decision: query.decision,
+        source: query.source,
+        search: query.search,
+        limit: 50_000,
+        before_id: None,
+    };
+
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .trim()
+        .to_ascii_lowercase();
+
+    match state.db.export_logs(filter, 50_000).await {
+        Ok(rows) if format == "json" => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"egress-guard-logs.json\"",
+                ),
+            ],
+            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string()),
+        )
+            .into_response(),
+        Ok(rows) => {
+            let mut csv = String::from(
+                "id,timestamp,source_ip,source_name,method,target_host,target_port,decision,reason,status_code,bytes_sent,bytes_received,duration_ms\n",
+            );
+            for r in rows {
+                let status = r.status_code.map(|c| c.to_string()).unwrap_or_default();
+                let _ = writeln!(
+                    csv,
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    r.id,
+                    csv_escape(&r.timestamp),
+                    csv_escape(&r.source_ip),
+                    csv_escape(&r.source_name),
+                    csv_escape(&r.method),
+                    csv_escape(&r.target_host),
+                    r.target_port,
+                    csv_escape(&r.decision),
+                    csv_escape(&r.reason),
+                    status,
+                    r.bytes_sent,
+                    r.bytes_received,
+                    r.duration_ms
+                );
+            }
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"egress-guard-logs.csv\"",
+                    ),
+                ],
+                csv,
+            )
+                .into_response()
+        }
+        Err(e) => db_err_response(e),
+    }
+}
+
+async fn api_logs_clear(State(state): State<AppState>) -> Response {
+    match state.db.clear_logs().await {
+        Ok(deleted) => {
+            info!(deleted, "traffic logs cleared via admin API");
+            Json(json!({ "deleted": deleted })).into_response()
+        }
+        Err(e) => db_err_response(e),
+    }
+}
+
+async fn api_metrics(State(state): State<AppState>) -> Response {
+    let db_ok = state.db.health_check().await.is_ok();
+    let proxy_ok = state.proxy_ready.load(Ordering::Acquire);
+    let up = if db_ok && proxy_ok { 1 } else { 0 };
+    let audit = if state.audit_mode.load(Ordering::Acquire) {
+        1
+    } else {
+        0
+    };
+    let active_conns = state.active_connections.load(Ordering::Relaxed);
+    let active_tunnels = state.active_tunnels.load(Ordering::Relaxed);
+    let active_rules = state.allowlist.active_count();
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# HELP egress_guard_up Whether egress-guard DB and proxy listener are healthy."
+    );
+    let _ = writeln!(out, "# TYPE egress_guard_up gauge");
+    let _ = writeln!(out, "egress_guard_up {up}");
+    let _ = writeln!(
+        out,
+        "# HELP egress_guard_audit_mode Whether audit (dry-run) mode is enabled."
+    );
+    let _ = writeln!(out, "# TYPE egress_guard_audit_mode gauge");
+    let _ = writeln!(out, "egress_guard_audit_mode {audit}");
+    let _ = writeln!(
+        out,
+        "# HELP egress_guard_active_connections Currently open client proxy connections."
+    );
+    let _ = writeln!(out, "# TYPE egress_guard_active_connections gauge");
+    let _ = writeln!(out, "egress_guard_active_connections {active_conns}");
+    let _ = writeln!(
+        out,
+        "# HELP egress_guard_active_tunnels Currently active CONNECT tunnels."
+    );
+    let _ = writeln!(out, "# TYPE egress_guard_active_tunnels gauge");
+    let _ = writeln!(out, "egress_guard_active_tunnels {active_tunnels}");
+    let _ = writeln!(
+        out,
+        "# HELP egress_guard_allowlist_rules_active Number of enabled allowlist rules."
+    );
+    let _ = writeln!(out, "# TYPE egress_guard_allowlist_rules_active gauge");
+    let _ = writeln!(out, "egress_guard_allowlist_rules_active {active_rules}");
+
+    if let Ok(snap) = state.db.metrics_snapshot().await {
+        let _ = writeln!(
+            out,
+            "# HELP egress_guard_requests_total Logged proxy requests grouped by decision and reason."
+        );
+        let _ = writeln!(out, "# TYPE egress_guard_requests_total counter");
+        for row in snap.requests {
+            let _ = writeln!(
+                out,
+                "egress_guard_requests_total{{decision=\"{}\",reason=\"{}\"}} {}",
+                prom_escape_label(&row.decision),
+                prom_escape_label(&row.reason),
+                row.count
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP egress_guard_bytes_sent_total Total bytes sent to upstreams across retained logs."
+        );
+        let _ = writeln!(out, "# TYPE egress_guard_bytes_sent_total counter");
+        let _ = writeln!(
+            out,
+            "egress_guard_bytes_sent_total {}",
+            snap.total_bytes_sent
+        );
+        let _ = writeln!(
+            out,
+            "# HELP egress_guard_bytes_received_total Total bytes received from upstreams across retained logs."
+        );
+        let _ = writeln!(out, "# TYPE egress_guard_bytes_received_total counter");
+        let _ = writeln!(
+            out,
+            "egress_guard_bytes_received_total {}",
+            snap.total_bytes_received
+        );
+    }
+
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response()
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn prom_escape_label(val: &str) -> String {
+    val.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 async fn api_allowlist_list(State(state): State<AppState>) -> Response {

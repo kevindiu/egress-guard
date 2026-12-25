@@ -28,6 +28,10 @@
         <span class="stat-label">Denied</span>
         <span id="stat-denied" class="stat-value text-deny">0</span>
       </div>
+      <div class="stat" id="stat-would-deny-wrap" hidden>
+        <span class="stat-label">Would Deny</span>
+        <span id="stat-would-deny" class="stat-value text-warn">0</span>
+      </div>
       <div class="stat">
         <span class="stat-label">Active Rules</span>
         <span id="stat-rules" class="stat-value">0</span>
@@ -35,10 +39,15 @@
     </div>
 
     <div class="topbar-right">
+      <button id="audit-toggle" class="btn btn-secondary btn-sm" title="Toggle Audit (dry-run) mode">Audit: Off</button>
       <button id="theme-toggle" class="btn btn-ghost btn-sm" title="Toggle theme">Theme</button>
       <button id="logout-btn" class="btn btn-ghost btn-sm" hidden>Logout</button>
     </div>
   </header>
+
+  <div id="audit-banner" class="audit-banner" hidden>
+    Audit Mode enabled — unallowlisted domains are logged as <code>WOULD_DENY</code> and allowed through; SSRF and port blocks remain strictly enforced.
+  </div>
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="traffic" role="tab">Live Traffic</button>
@@ -53,6 +62,7 @@
         <div class="pill-group" id="decision-filters">
           <button class="pill active" data-decision="">All</button>
           <button class="pill" data-decision="DENIED">Denied</button>
+          <button class="pill" data-decision="WOULD_DENY">Would Deny</button>
           <button class="pill" data-decision="ALLOWED">Allowed</button>
         </div>
 
@@ -70,6 +80,8 @@
         <div class="toolbar-actions">
           <button id="pause-btn" class="btn btn-secondary btn-sm">Pause</button>
           <button id="refresh-traffic-btn" class="btn btn-secondary btn-sm">Refresh</button>
+          <button id="export-logs-btn" class="btn btn-secondary btn-sm">Export CSV</button>
+          <button id="clear-logs-btn" class="btn btn-danger btn-sm">Clear</button>
         </div>
       </div>
 

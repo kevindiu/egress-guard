@@ -89,7 +89,16 @@ api.telegram.org
 | `LOG_RETENTION_ROWS` | `10000` | Maximum traffic log rows retained in SQLite |
 | `RDNS_TTL_SECS` | `60` | Cache TTL for reverse DNS source identification |
 | `PROXY_CONNECT_TIMEOUT_SECS` | `10` | DNS resolution and upstream TCP connect timeout |
+| `AUDIT_MODE` | `false` | Log unallowlisted domains as `WOULD_DENY` instead of blocking (SSRF & port blocks stay enforced) |
+| `NORMALIZE_COMPOSE_NAMES` | `true` | Simplify Docker Compose PTR names (e.g. `stack-hermes-1` → `hermes`) |
+| `METRICS_PUBLIC` | `false` | Expose Prometheus `GET /metrics` without authentication |
 | `RUST_LOG` | `info` | Tracing log filter (`error`, `warn`, `info`, `debug`) |
+
+### Metrics & Operations
+
+- **Prometheus metrics**: `GET /api/metrics` (authenticated) and `GET /metrics` (authenticated unless `METRICS_PUBLIC=true`) expose `egress_guard_up`, `egress_guard_audit_mode`, `egress_guard_active_connections`, `egress_guard_active_tunnels`, `egress_guard_allowlist_rules_active`, `egress_guard_requests_total`, `egress_guard_bytes_sent_total`, and `egress_guard_bytes_received_total`.
+- **Log export & clear**: `GET /api/logs/export?format=csv|json` downloads filtered logs; `DELETE /api/logs` clears traffic history.
+- **Audit mode live toggle**: `GET /api/settings` and `PATCH /api/settings` (`{"audit_mode": true|false}`) toggle Audit Mode without restarting.
 
 ## Local Development & Testing
 

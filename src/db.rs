@@ -69,9 +69,24 @@ pub struct LogsPage {
 pub struct Stats {
     pub total_allowed: i64,
     pub total_denied: i64,
+    pub total_would_deny: i64,
     pub active_rules: i64,
     pub total_rules: i64,
     pub distinct_sources: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestMetricRow {
+    pub decision: String,
+    pub reason: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MetricsSnapshot {
+    pub requests: Vec<RequestMetricRow>,
+    pub total_bytes_sent: i64,
+    pub total_bytes_received: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,7 +545,7 @@ impl Database {
 
             if let Some(decision) = filter.decision.as_deref() {
                 let d = decision.trim().to_ascii_uppercase();
-                if d == "ALLOWED" || d == "DENIED" {
+                if d == "ALLOWED" || d == "DENIED" || d == "WOULD_DENY" {
                     conditions.push("decision = ?".to_string());
                     values.push(rusqlite::types::Value::Text(d));
                 }
@@ -629,6 +644,115 @@ impl Database {
         .await
     }
 
+    pub async fn export_logs(
+        &self,
+        filter: LogFilter,
+        max_rows: usize,
+    ) -> Result<Vec<TrafficLog>, DbError> {
+        self.with_conn(move |conn| {
+            let limit = max_rows.clamp(1, 50_000);
+            let mut conditions: Vec<String> = Vec::new();
+            let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+            if let Some(decision) = filter.decision.as_deref() {
+                let d = decision.trim().to_ascii_uppercase();
+                if d == "ALLOWED" || d == "DENIED" || d == "WOULD_DENY" {
+                    conditions.push("decision = ?".to_string());
+                    values.push(rusqlite::types::Value::Text(d));
+                }
+            }
+
+            if let Some(source) = filter.source.as_deref() {
+                let s = source.trim();
+                if !s.is_empty() {
+                    conditions.push("(source_name = ? OR source_ip = ?)".to_string());
+                    values.push(rusqlite::types::Value::Text(s.to_string()));
+                    values.push(rusqlite::types::Value::Text(s.to_string()));
+                }
+            }
+
+            if let Some(search) = filter.search.as_deref() {
+                let q = search.trim();
+                if !q.is_empty() {
+                    let pattern = format!("%{}%", q.to_ascii_lowercase());
+                    conditions.push(
+                        "(LOWER(target_host) LIKE ? OR LOWER(source_name) LIKE ? OR LOWER(reason) LIKE ?)"
+                            .to_string(),
+                    );
+                    values.push(rusqlite::types::Value::Text(pattern.clone()));
+                    values.push(rusqlite::types::Value::Text(pattern.clone()));
+                    values.push(rusqlite::types::Value::Text(pattern));
+                }
+            }
+
+            let where_clause = if conditions.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", conditions.join(" AND "))
+            };
+            values.push(rusqlite::types::Value::Integer(limit as i64));
+
+            let sql = format!(
+                "SELECT id, timestamp, source_ip, source_name, method, target_host,
+                        target_port, decision, reason, status_code, bytes_sent,
+                        bytes_received, duration_ms
+                 FROM traffic_logs
+                 {where_clause}
+                 ORDER BY id DESC
+                 LIMIT ?"
+            );
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values), row_to_traffic_log)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn clear_logs(&self) -> Result<usize, DbError> {
+        self.with_conn(|conn| {
+            let deleted = conn.execute("DELETE FROM traffic_logs", [])?;
+            Ok(deleted)
+        })
+        .await
+    }
+
+    pub async fn metrics_snapshot(&self) -> Result<MetricsSnapshot, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT decision, reason, COUNT(*)
+                 FROM traffic_logs
+                 GROUP BY decision, reason
+                 ORDER BY decision ASC, reason ASC",
+            )?;
+            let requests = stmt
+                .query_map([], |row| {
+                    Ok(RequestMetricRow {
+                        decision: row.get(0)?,
+                        reason: row.get(1)?,
+                        count: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let (total_bytes_sent, total_bytes_received): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(bytes_sent), 0), COALESCE(SUM(bytes_received), 0)
+                 FROM traffic_logs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+
+            Ok(MetricsSnapshot {
+                requests,
+                total_bytes_sent,
+                total_bytes_received,
+            })
+        })
+        .await
+    }
+
     pub async fn get_stats(&self) -> Result<Stats, DbError> {
         self.with_conn(|conn| {
             let total_allowed: i64 = conn.query_row(
@@ -638,6 +762,11 @@ impl Database {
             )?;
             let total_denied: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM traffic_logs WHERE decision = 'DENIED'",
+                [],
+                |row| row.get(0),
+            )?;
+            let total_would_deny: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM traffic_logs WHERE decision = 'WOULD_DENY'",
                 [],
                 |row| row.get(0),
             )?;
@@ -657,6 +786,7 @@ impl Database {
             Ok(Stats {
                 total_allowed,
                 total_denied,
+                total_would_deny,
                 active_rules,
                 total_rules,
                 distinct_sources,

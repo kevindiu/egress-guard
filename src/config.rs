@@ -16,6 +16,9 @@ pub struct Config {
     pub log_retention_rows: usize,
     pub rdns_ttl: Duration,
     pub proxy_connect_timeout: Duration,
+    pub audit_mode: bool,
+    pub normalize_compose_names: bool,
+    pub metrics_public: bool,
 }
 
 impl Config {
@@ -34,6 +37,9 @@ impl Config {
         let log_retention_rows = env_parse("LOG_RETENTION_ROWS", 10_000usize)?;
         let rdns_ttl_secs = env_parse("RDNS_TTL_SECS", 60u64)?;
         let proxy_connect_timeout_secs = env_parse("PROXY_CONNECT_TIMEOUT_SECS", 10u64)?;
+        let audit_mode = env_bool("AUDIT_MODE", false)?;
+        let normalize_compose_names = env_bool("NORMALIZE_COMPOSE_NAMES", true)?;
+        let metrics_public = env_bool("METRICS_PUBLIC", false)?;
 
         Ok(Self {
             proxy_bind,
@@ -48,6 +54,9 @@ impl Config {
             log_retention_rows,
             rdns_ttl: Duration::from_secs(rdns_ttl_secs),
             proxy_connect_timeout: Duration::from_secs(proxy_connect_timeout_secs),
+            audit_mode,
+            normalize_compose_names,
+            metrics_public,
         })
     }
 }

@@ -61,6 +61,22 @@ code {
 
 .text-allow { color: var(--allow); }
 .text-deny { color: var(--deny); }
+.text-warn { color: var(--warn); }
+
+.audit-banner {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-bottom: 1px solid var(--border);
+  padding: 8px 20px;
+  font-size: 13px;
+  text-align: center;
+}
+
+.btn-audit-on {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: var(--warn);
+}
 
 /* Login */
 .login-page {
@@ -426,6 +442,7 @@ tbody tr:hover { background: rgba(127, 145, 175, 0.05); }
 
 .badge-allowed { background: var(--allow-bg); color: var(--allow); }
 .badge-denied { background: var(--deny-bg); color: var(--deny); }
+.badge-audit { background: var(--warn-bg); color: var(--warn); }
 .badge-wildcard { background: rgba(79, 140, 255, 0.16); color: var(--accent); }
 .badge-exact { background: var(--surface-2); color: var(--muted); }
 .badge-lock { background: var(--warn-bg); color: var(--warn); }
