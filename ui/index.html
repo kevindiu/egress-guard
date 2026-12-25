@@ -39,19 +39,19 @@
     </div>
 
     <div class="topbar-right">
+      <button id="policy-toggle" class="btn btn-secondary btn-sm" title="Switch default action when no rule matches">Policy: Deny-Default</button>
+      <button id="autorecord-toggle" class="btn btn-secondary btn-sm" title="Auto-record new allowed domains into Rules">Auto-Record: Off</button>
       <button id="audit-toggle" class="btn btn-secondary btn-sm" title="Toggle Audit (dry-run) mode">Audit: Off</button>
       <button id="theme-toggle" class="btn btn-ghost btn-sm" title="Toggle theme">Theme</button>
       <button id="logout-btn" class="btn btn-ghost btn-sm" hidden>Logout</button>
     </div>
   </header>
 
-  <div id="audit-banner" class="audit-banner" hidden>
-    Audit Mode enabled — unallowlisted domains are logged as <code>WOULD_DENY</code> and allowed through; SSRF and port blocks remain strictly enforced.
-  </div>
+  <div id="audit-banner" class="audit-banner" hidden></div>
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="traffic" role="tab">Live Traffic</button>
-    <button class="tab" data-tab="allowlist" role="tab">Allowlist</button>
+    <button class="tab" data-tab="allowlist" role="tab">Rules</button>
     <button class="tab" data-tab="sources" role="tab">Source Labels</button>
   </nav>
 
@@ -110,12 +110,19 @@
       </div>
     </section>
 
-    <!-- Allowlist Tab -->
+    <!-- Rules Tab -->
     <section id="tab-allowlist" class="tab-panel" hidden>
-      <form id="add-rule-form" class="card form-grid">
+      <form id="add-rule-form" class="card form-grid form-grid-5">
         <div class="field">
           <label for="rule-pattern">Domain Pattern</label>
           <input id="rule-pattern" type="text" required placeholder="api.openai.com or .openai.com" />
+        </div>
+        <div class="field">
+          <label for="rule-action">Action</label>
+          <select id="rule-action">
+            <option value="ALLOW">ALLOW</option>
+            <option value="DENY">DENY</option>
+          </select>
         </div>
         <div class="field">
           <label for="rule-scope">Scope</label>
@@ -143,6 +150,7 @@
           <thead>
             <tr>
               <th>Enabled</th>
+              <th>Action</th>
               <th>Pattern</th>
               <th>Scope</th>
               <th>Note</th>
@@ -151,7 +159,7 @@
           </thead>
           <tbody id="allowlist-tbody"></tbody>
         </table>
-        <div id="allowlist-empty" class="empty-state" hidden>No allowlist rules configured. All egress traffic is denied by default.</div>
+        <div id="allowlist-empty" class="empty-state" hidden>No rules configured yet.</div>
       </div>
     </section>
 
@@ -204,9 +212,9 @@
         <h2>Import Allowlist</h2>
         <button id="close-import-btn" class="btn btn-ghost btn-sm">Close</button>
       </div>
-      <p class="muted">One entry per line: <code>domain [scope] [# note]</code>. Leading dot (<code>.openai.com</code>) matches root and subdomains.</p>
+      <p class="muted">One entry per line: <code>[!]domain [scope] [# note]</code>. Prefix with <code>!</code> for DENY rules. Leading dot (<code>.openai.com</code>) matches root and subdomains.</p>
       <input id="import-file" type="file" accept=".txt,text/plain" />
-      <textarea id="import-text" rows="10" placeholder="api.telegram.org # Telegram bot&#10;.openai.com hermes # LLM API"></textarea>
+      <textarea id="import-text" rows="10" placeholder="api.telegram.org # Telegram bot&#10;.openai.com hermes # LLM API&#10;!.tracker.net # Block trackers"></textarea>
       <div class="modal-footer">
         <button id="submit-import-btn" class="btn btn-primary">Import Entries</button>
       </div>
@@ -224,6 +232,11 @@
         <input id="edit-id" type="hidden" />
         <label for="edit-pattern">Domain Pattern</label>
         <input id="edit-pattern" type="text" required />
+        <label for="edit-action">Action</label>
+        <select id="edit-action">
+          <option value="ALLOW">ALLOW</option>
+          <option value="DENY">DENY</option>
+        </select>
         <label for="edit-scope">Scope</label>
         <input id="edit-scope" type="text" required />
         <label for="edit-note">Note</label>

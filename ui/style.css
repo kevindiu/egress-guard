@@ -283,6 +283,34 @@ textarea {
   align-items: end;
 }
 
+.form-grid-5 {
+  grid-template-columns: 1.2fr 0.55fr 0.8fr 1.2fr auto;
+}
+
+.btn-policy-allow {
+  background: var(--allow-bg);
+  color: var(--allow);
+  border-color: var(--allow);
+}
+
+.btn-action-pill {
+  cursor: pointer;
+  border: 1px solid transparent;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.btn-action-pill:hover { filter: brightness(1.12); }
+
+.btn-deny-xs {
+  background: var(--deny-bg);
+  color: var(--deny);
+  border-color: transparent;
+}
+.btn-deny-xs:hover { filter: brightness(1.12); }
+
 .field {
   display: flex;
   flex-direction: column;

@@ -3,11 +3,66 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RuleAction {
+    #[default]
+    Allow,
+    Deny,
+}
+
+impl RuleAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleAction::Allow => "ALLOW",
+            RuleAction::Deny => "DENY",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("allow") {
+            Ok(RuleAction::Allow)
+        } else if t.eq_ignore_ascii_case("deny") || t.eq_ignore_ascii_case("block") {
+            Ok(RuleAction::Deny)
+        } else {
+            Err(format!(
+                "invalid rule action {raw:?}: expected ALLOW or DENY"
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyOutcome {
+    AllowRule,
+    AllowDefault,
+    DenyRule,
+    DenyDefault,
+}
+
+impl PolicyOutcome {
+    pub fn is_allowed(self) -> bool {
+        matches!(self, PolicyOutcome::AllowRule | PolicyOutcome::AllowDefault)
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            PolicyOutcome::AllowRule => "allowlist_match",
+            PolicyOutcome::AllowDefault => "default_allow",
+            PolicyOutcome::DenyRule => "blocked_by_rule",
+            PolicyOutcome::DenyDefault => "not_in_allowlist",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AllowlistRule {
     pub id: i64,
     pub pattern: String,
     pub scope: String,
+    #[serde(default)]
+    pub action: RuleAction,
     pub note: String,
     pub enabled: bool,
     pub created_at: String,
@@ -18,6 +73,7 @@ pub struct AllowlistRule {
 pub struct ImportEntry {
     pub pattern: String,
     pub scope: String,
+    pub action: RuleAction,
     pub note: String,
 }
 
@@ -32,9 +88,11 @@ enum CompiledScope {
 struct CompiledRule {
     pattern: String,
     scope: CompiledScope,
+    action: RuleAction,
 }
 
-/// Hot-reloadable, deny-by-default allowlist stored in memory.
+/// Hot-reloadable domain rule store supporting ALLOW and DENY rules.
+/// Explicit DENY rules always take precedence over ALLOW rules and default-allow.
 #[derive(Clone, Default)]
 pub struct AllowlistStore {
     inner: Arc<RwLock<Vec<CompiledRule>>>,
@@ -56,7 +114,11 @@ impl AllowlistStore {
                 let pattern = normalize_and_validate_pattern(&r.pattern).ok()?;
                 let scope_str = normalize_scope(&r.scope).ok()?;
                 let scope = compile_scope(&scope_str);
-                Some(CompiledRule { pattern, scope })
+                Some(CompiledRule {
+                    pattern,
+                    scope,
+                    action: r.action,
+                })
             })
             .collect();
 
@@ -65,19 +127,27 @@ impl AllowlistStore {
         }
     }
 
-    /// Returns `true` iff an enabled rule matches both `host` and source (`source_ip` / `source_name`).
-    pub fn is_allowed(&self, host: &str, source_ip: IpAddr, source_name: &str) -> bool {
+    /// Evaluates whether `host` from (`source_ip` / `source_name`) is permitted.
+    /// Precedence: explicit `DENY` rule > explicit `ALLOW` rule > `default_allow`.
+    pub fn evaluate(
+        &self,
+        host: &str,
+        source_ip: IpAddr,
+        source_name: &str,
+        default_allow: bool,
+    ) -> PolicyOutcome {
         let norm_host = normalize_host(host);
         if norm_host.is_empty() {
-            return false;
+            return PolicyOutcome::DenyDefault;
         }
         let norm_source_name = source_name.trim().to_ascii_lowercase();
 
         let guard = match self.inner.read() {
             Ok(g) => g,
-            Err(_) => return false,
+            Err(_) => return PolicyOutcome::DenyDefault,
         };
 
+        let mut matched_allow = false;
         for rule in guard.iter() {
             if !pattern_matches_host(&rule.pattern, &norm_host) {
                 continue;
@@ -89,11 +159,30 @@ impl AllowlistStore {
                     !norm_source_name.is_empty() && norm_source_name == *name
                 }
             };
-            if scope_matches {
-                return true;
+            if !scope_matches {
+                continue;
+            }
+            match rule.action {
+                RuleAction::Deny => return PolicyOutcome::DenyRule,
+                RuleAction::Allow => matched_allow = true,
             }
         }
-        false
+
+        if matched_allow {
+            PolicyOutcome::AllowRule
+        } else if default_allow {
+            PolicyOutcome::AllowDefault
+        } else {
+            PolicyOutcome::DenyDefault
+        }
+    }
+
+    /// Strict deny-by-default check helper.
+    pub fn is_allowed(&self, host: &str, source_ip: IpAddr, source_name: &str) -> bool {
+        matches!(
+            self.evaluate(host, source_ip, source_name, false),
+            PolicyOutcome::AllowRule
+        )
     }
 
     pub fn active_count(&self) -> usize {
@@ -190,12 +279,14 @@ pub fn pattern_matches_host(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// Parses plain-text allowlist lines:
+/// Parses plain-text rule lines:
 /// - Blank lines and `#` comment lines are ignored.
+/// - Prefix a pattern with `!` to create a `DENY` rule (e.g. `!ads.example.com`).
 /// - Supported forms:
 ///   - `api.telegram.org`
 ///   - `.openai.com # optional note`
 ///   - `.openai.com hermes # scoped to hermes`
+///   - `!.tracker.net hermes # block for hermes`
 pub fn parse_plaintext_allowlist(input: &str) -> (Vec<ImportEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut errors = Vec::new();
@@ -212,12 +303,18 @@ pub fn parse_plaintext_allowlist(input: &str) -> (Vec<ImportEntry>, Vec<String>)
         }
 
         let mut parts = content.split_whitespace();
-        let raw_pattern = parts.next().unwrap_or("");
+        let raw_token = parts.next().unwrap_or("");
         let raw_scope = parts.next().unwrap_or("global");
         if parts.next().is_some() {
             errors.push(format!("line {line_no}: too many columns"));
             continue;
         }
+
+        let (action, raw_pattern) = if let Some(rest) = raw_token.strip_prefix('!') {
+            (RuleAction::Deny, rest)
+        } else {
+            (RuleAction::Allow, raw_token)
+        };
 
         let pattern = match normalize_and_validate_pattern(raw_pattern) {
             Ok(p) => p,
@@ -238,6 +335,7 @@ pub fn parse_plaintext_allowlist(input: &str) -> (Vec<ImportEntry>, Vec<String>)
         entries.push(ImportEntry {
             pattern,
             scope,
+            action,
             note,
         });
     }
@@ -246,10 +344,13 @@ pub fn parse_plaintext_allowlist(input: &str) -> (Vec<ImportEntry>, Vec<String>)
 }
 
 pub fn format_plaintext_allowlist(rules: &[AllowlistRule]) -> String {
-    let mut out = String::from("# egress-guard allowlist\n# format: <domain> [scope] [# note]\n\n");
+    let mut out = String::from("# egress-guard rules\n# format: [!]domain [scope] [# note]\n\n");
     for rule in rules {
         if !rule.enabled {
             out.push_str("# [disabled] ");
+        }
+        if rule.action == RuleAction::Deny {
+            out.push('!');
         }
         out.push_str(&rule.pattern);
         if rule.scope != "global" {
@@ -269,11 +370,18 @@ pub fn format_plaintext_allowlist(rules: &[AllowlistRule]) -> String {
 mod tests {
     use super::*;
 
-    fn rule(id: i64, pattern: &str, scope: &str, enabled: bool) -> AllowlistRule {
+    fn rule(
+        id: i64,
+        pattern: &str,
+        scope: &str,
+        action: RuleAction,
+        enabled: bool,
+    ) -> AllowlistRule {
         AllowlistRule {
             id,
             pattern: pattern.to_string(),
             scope: scope.to_string(),
+            action,
             note: String::new(),
             enabled,
             created_at: String::new(),
@@ -300,10 +408,16 @@ mod tests {
     #[test]
     fn store_respects_enabled_normalization_and_scopes() {
         let store = AllowlistStore::new(vec![
-            rule(1, "API.Telegram.ORG.", "global", true),
-            rule(2, ".openai.com", "hermes", true),
-            rule(3, ".github.com", "172.20.0.0/24", true),
-            rule(4, "disabled.example.com", "global", false),
+            rule(1, "API.Telegram.ORG.", "global", RuleAction::Allow, true),
+            rule(2, ".openai.com", "hermes", RuleAction::Allow, true),
+            rule(3, ".github.com", "172.20.0.0/24", RuleAction::Allow, true),
+            rule(
+                4,
+                "disabled.example.com",
+                "global",
+                RuleAction::Allow,
+                false,
+            ),
         ]);
 
         let ip_in: IpAddr = "172.20.0.10".parse().unwrap();
@@ -322,6 +436,37 @@ mod tests {
 
         // Deny by default
         assert!(!store.is_allowed("unlisted.example.org", ip_in, "hermes"));
+    }
+
+    #[test]
+    fn deny_rules_override_allow_rules_and_default_allow() {
+        let store = AllowlistStore::new(vec![
+            rule(1, ".example.com", "global", RuleAction::Allow, true),
+            rule(2, "ads.example.com", "global", RuleAction::Deny, true),
+            rule(3, ".tracker.net", "hermes", RuleAction::Deny, true),
+        ]);
+        let ip: IpAddr = "172.20.0.10".parse().unwrap();
+
+        assert_eq!(
+            store.evaluate("api.example.com", ip, "hermes", false),
+            PolicyOutcome::AllowRule
+        );
+        assert_eq!(
+            store.evaluate("ads.example.com", ip, "hermes", true),
+            PolicyOutcome::DenyRule
+        );
+        assert_eq!(
+            store.evaluate("a.tracker.net", ip, "hermes", true),
+            PolicyOutcome::DenyRule
+        );
+        assert_eq!(
+            store.evaluate("a.tracker.net", ip, "moneyeasy", true),
+            PolicyOutcome::AllowDefault
+        );
+        assert_eq!(
+            store.evaluate("a.tracker.net", ip, "moneyeasy", false),
+            PolicyOutcome::DenyDefault
+        );
     }
 
     #[test]
@@ -354,22 +499,27 @@ mod tests {
 api.telegram.org # bot API
 
 .openai.com hermes # LLM calls
+!.tracker.net # block trackers
 *.invalid.com
 "#;
         let (entries, errors) = parse_plaintext_allowlist(input);
         assert_eq!(errors.len(), 1);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].pattern, "api.telegram.org");
+        assert_eq!(entries[0].action, RuleAction::Allow);
         assert_eq!(entries[0].scope, "global");
         assert_eq!(entries[0].note, "bot API");
         assert_eq!(entries[1].pattern, ".openai.com");
         assert_eq!(entries[1].scope, "hermes");
+        assert_eq!(entries[2].pattern, ".tracker.net");
+        assert_eq!(entries[2].action, RuleAction::Deny);
 
         let rules = vec![
             AllowlistRule {
                 id: 1,
                 pattern: "api.telegram.org".to_string(),
                 scope: "global".to_string(),
+                action: RuleAction::Allow,
                 note: "bot API".to_string(),
                 enabled: true,
                 created_at: String::new(),
@@ -377,9 +527,10 @@ api.telegram.org # bot API
             },
             AllowlistRule {
                 id: 2,
-                pattern: ".openai.com".to_string(),
+                pattern: ".tracker.net".to_string(),
                 scope: "hermes".to_string(),
-                note: "LLM calls".to_string(),
+                action: RuleAction::Deny,
+                note: "block".to_string(),
                 enabled: false,
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -387,6 +538,6 @@ api.telegram.org # bot API
         ];
         let exported = format_plaintext_allowlist(&rules);
         assert!(exported.contains("api.telegram.org # bot API"));
-        assert!(exported.contains("# [disabled] .openai.com hermes # LLM calls"));
+        assert!(exported.contains("# [disabled] !.tracker.net hermes # block"));
     }
 }

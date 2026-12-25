@@ -14,6 +14,8 @@
     allowlistSearch: "",
     paused: false,
     auditMode: false,
+    defaultAction: "deny",
+    autoRecordDomains: false,
     sse: null,
   };
 
@@ -92,9 +94,25 @@
     return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
+  const MULTIPART_SUFFIXES = new Set([
+    "co.uk", "org.uk", "gov.uk", "ac.uk",
+    "com.hk", "org.hk", "edu.hk", "net.hk",
+    "com.au", "net.au", "org.au",
+    "co.jp", "ne.jp", "or.jp", "ac.jp",
+    "com.tw", "org.tw", "net.tw",
+    "com.cn", "net.cn", "org.cn",
+    "com.sg", "net.sg", "co.nz",
+  ]);
+
   function wildcardSuggestion(host) {
     const clean = (host || "").trim().toLowerCase().replace(/\.$/, "");
     const parts = clean.split(".").filter(Boolean);
+    if (parts.length >= 4 && MULTIPART_SUFFIXES.has(parts.slice(-2).join("."))) {
+      return `.${parts.slice(-3).join(".")}`;
+    }
+    if (parts.length === 3 && MULTIPART_SUFFIXES.has(parts.slice(-2).join("."))) {
+      return `.${clean}`;
+    }
     if (parts.length >= 3) {
       return `.${parts.slice(-2).join(".")}`;
     }
@@ -118,19 +136,55 @@
       const wouldDeny = Number(stats.total_would_deny) || 0;
       document.getElementById("stat-would-deny").textContent = String(wouldDeny);
       document.getElementById("stat-would-deny-wrap").hidden = wouldDeny === 0 && !stats.audit_mode;
-      applyAuditModeUI(Boolean(stats.audit_mode));
+      applyPolicyUI(
+        Boolean(stats.audit_mode),
+        stats.default_action || "deny",
+        Boolean(stats.auto_record_domains)
+      );
     } catch {
       // ignore transient errors
     }
   }
 
-  function applyAuditModeUI(enabled) {
-    state.auditMode = enabled;
-    const btn = document.getElementById("audit-toggle");
+  function applyPolicyUI(auditMode, defaultAction, autoRecord) {
+    state.auditMode = auditMode;
+    state.defaultAction = defaultAction === "allow" ? "allow" : "deny";
+    state.autoRecordDomains = autoRecord;
+
+    const policyBtn = document.getElementById("policy-toggle");
+    const autoBtn = document.getElementById("autorecord-toggle");
+    const auditBtn = document.getElementById("audit-toggle");
     const banner = document.getElementById("audit-banner");
-    btn.textContent = enabled ? "Audit: On" : "Audit: Off";
-    btn.classList.toggle("btn-audit-on", enabled);
-    banner.hidden = !enabled;
+
+    const isAllow = state.defaultAction === "allow";
+    policyBtn.textContent = isAllow ? "Policy: Allow-Default" : "Policy: Deny-Default";
+    policyBtn.classList.toggle("btn-policy-allow", isAllow);
+
+    autoBtn.textContent = autoRecord ? "Auto-Record: On" : "Auto-Record: Off";
+    autoBtn.classList.toggle("btn-audit-on", autoRecord);
+
+    auditBtn.textContent = auditMode ? "Audit: On" : "Audit: Off";
+    auditBtn.classList.toggle("btn-audit-on", auditMode);
+
+    const msgs = [];
+    if (isAllow) {
+      msgs.push(
+        autoRecord
+          ? "Allow-Default + Auto-Record active: new domains are allowed and saved as ALLOW rules — toggle any rule to DENY to block immediately."
+          : "Allow-Default active: unmatched domains are allowed unless blocked by an explicit DENY rule."
+      );
+    }
+    if (auditMode && !isAllow) {
+      msgs.push(
+        "Audit Mode enabled — unallowlisted domains are logged as WOULD_DENY and allowed through."
+      );
+    }
+    if (msgs.length > 0) {
+      banner.textContent = `${msgs.join(" ")} SSRF and port blocks remain strictly enforced.`;
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
   }
 
   // Auth status
@@ -302,11 +356,13 @@
     tr.appendChild(tdDur);
 
     const tdAct = document.createElement("td");
+    const isDomain = entry.target_host && !isIpLiteral(entry.target_host);
     if (entry.decision === "DENIED" || entry.decision === "WOULD_DENY") {
       const canQuickAllow =
-        (entry.reason === "not_in_allowlist" || entry.reason === "audit_not_in_allowlist") &&
-        entry.target_host &&
-        !isIpLiteral(entry.target_host);
+        (entry.reason === "not_in_allowlist" ||
+          entry.reason === "audit_not_in_allowlist" ||
+          entry.reason === "blocked_by_rule") &&
+        isDomain;
       if (canQuickAllow) {
         const wrap = document.createElement("div");
         wrap.className = "quick-actions";
@@ -314,16 +370,16 @@
         const exactBtn = document.createElement("button");
         exactBtn.className = "btn btn-allow btn-xs";
         exactBtn.textContent = `Allow ${entry.target_host}`;
-        exactBtn.addEventListener("click", () => quickAllow(entry.target_host, "global", exactBtn));
+        exactBtn.addEventListener("click", () => quickSetRule(entry.target_host, "global", "ALLOW", exactBtn));
         wrap.appendChild(exactBtn);
 
         const wild = wildcardSuggestion(entry.target_host);
-        if (wild && wild !== `.${entry.target_host}` || wild.startsWith(".")) {
+        if (wild && wild.startsWith(".")) {
           const wildBtn = document.createElement("button");
           wildBtn.className = "btn btn-secondary btn-xs";
           wildBtn.textContent = wild;
           wildBtn.title = `Allow wildcard ${wild} (matches root & subdomains)`;
-          wildBtn.addEventListener("click", () => quickAllow(wild, "global", wildBtn));
+          wildBtn.addEventListener("click", () => quickSetRule(wild, "global", "ALLOW", wildBtn));
           wrap.appendChild(wildBtn);
         }
 
@@ -332,24 +388,52 @@
         const lock = document.createElement("span");
         lock.className = "badge badge-lock";
         lock.textContent = entry.reason === "private_ip_blocked" ? "SSRF blocked" : "Port blocked";
-        lock.title = "Hard policy enforcement cannot be bypassed via allowlist";
+        lock.title = "Hard policy enforcement cannot be bypassed via rules";
         tdAct.appendChild(lock);
       }
+    } else if (entry.decision === "ALLOWED" && isDomain) {
+      const wrap = document.createElement("div");
+      wrap.className = "quick-actions";
+
+      const blockBtn = document.createElement("button");
+      blockBtn.className = "btn btn-deny-xs btn-xs";
+      blockBtn.textContent = `Block ${entry.target_host}`;
+      blockBtn.addEventListener("click", () => quickSetRule(entry.target_host, "global", "DENY", blockBtn));
+      wrap.appendChild(blockBtn);
+
+      const wild = wildcardSuggestion(entry.target_host);
+      if (wild && wild.startsWith(".")) {
+        const wildBlockBtn = document.createElement("button");
+        wildBlockBtn.className = "btn btn-secondary btn-xs";
+        wildBlockBtn.textContent = `!${wild}`;
+        wildBlockBtn.title = `Block wildcard ${wild} (overrides allow rules)`;
+        wildBlockBtn.addEventListener("click", () => quickSetRule(wild, "global", "DENY", wildBlockBtn));
+        wrap.appendChild(wildBlockBtn);
+      }
+
+      tdAct.appendChild(wrap);
     }
     tr.appendChild(tdAct);
 
     return tr;
   }
 
-  async function quickAllow(pattern, scope, btn) {
+  async function quickSetRule(pattern, scope, action, btn) {
     btn.disabled = true;
     try {
       await api("/api/allowlist", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pattern, scope, note: "Added from live monitor", enabled: true }),
+        body: JSON.stringify({
+          pattern,
+          scope,
+          action,
+          note: "Updated from live monitor",
+          enabled: true,
+          upsert: true,
+        }),
       });
-      toast(`Allowed ${pattern} (${scope})`, "success");
+      toast(`${action === "DENY" ? "Blocked" : "Allowed"} ${pattern} (${scope})`, "success");
       loadStats();
     } catch (err) {
       toast(err.message, "error");
@@ -470,6 +554,31 @@
       tdEn.appendChild(cb);
       tr.appendChild(tdEn);
 
+      const tdAction = document.createElement("td");
+      const ruleAction = (rule.action || "ALLOW").toUpperCase();
+      const actionBtn = document.createElement("button");
+      actionBtn.className = `btn-action-pill ${ruleAction === "DENY" ? "badge-denied" : "badge-allowed"}`;
+      actionBtn.textContent = ruleAction;
+      actionBtn.title = "Click to toggle between ALLOW and DENY";
+      actionBtn.addEventListener("click", async () => {
+        const nextAction = ruleAction === "DENY" ? "ALLOW" : "DENY";
+        try {
+          await api(`/api/allowlist/${rule.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: nextAction }),
+          });
+          rule.action = nextAction;
+          toast(`${rule.pattern} set to ${nextAction}`, "success");
+          renderAllowlist();
+          loadStats();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+      tdAction.appendChild(actionBtn);
+      tr.appendChild(tdAction);
+
       const tdPat = document.createElement("td");
       const code = document.createElement("code");
       code.textContent = rule.pattern;
@@ -523,6 +632,7 @@
   function openEditModal(rule) {
     document.getElementById("edit-id").value = String(rule.id);
     document.getElementById("edit-pattern").value = rule.pattern;
+    document.getElementById("edit-action").value = (rule.action || "ALLOW").toUpperCase();
     document.getElementById("edit-scope").value = rule.scope;
     document.getElementById("edit-note").value = rule.note || "";
     document.getElementById("edit-modal").hidden = false;
@@ -646,6 +756,47 @@
       }
     });
 
+    document.getElementById("policy-toggle").addEventListener("click", async () => {
+      const next = state.defaultAction === "allow" ? "deny" : "allow";
+      try {
+        const res = await api("/api/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ default_action: next }),
+        });
+        applyPolicyUI(Boolean(res.audit_mode), res.default_action, Boolean(res.auto_record_domains));
+        loadStats();
+        toast(
+          res.default_action === "allow"
+            ? "Default policy set to ALLOW (explicit DENY rules still block)"
+            : "Default policy set to DENY (allowlist mode)",
+          "success"
+        );
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    document.getElementById("autorecord-toggle").addEventListener("click", async () => {
+      const next = !state.autoRecordDomains;
+      try {
+        const res = await api("/api/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auto_record_domains: next }),
+        });
+        applyPolicyUI(Boolean(res.audit_mode), res.default_action, Boolean(res.auto_record_domains));
+        toast(
+          res.auto_record_domains
+            ? "Auto-Record enabled: new allowed domains are added to Rules"
+            : "Auto-Record disabled",
+          "success"
+        );
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
     document.getElementById("audit-toggle").addEventListener("click", async () => {
       const next = !state.auditMode;
       try {
@@ -654,12 +805,12 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ audit_mode: next }),
         });
-        applyAuditModeUI(Boolean(res.audit_mode));
+        applyPolicyUI(Boolean(res.audit_mode), res.default_action, Boolean(res.auto_record_domains));
         loadStats();
         toast(
           res.audit_mode
             ? "Audit Mode enabled (WOULD_DENY logged, SSRF/ports still blocked)"
-            : "Audit Mode disabled (strict allowlist enforcement active)",
+            : "Audit Mode disabled (strict enforcement active)",
           "success"
         );
       } catch (err) {
@@ -669,21 +820,22 @@
 
     document.getElementById("load-more-btn").addEventListener("click", () => loadLogs(true));
 
-    // Add allowlist rule
+    // Add rule
     document.getElementById("add-rule-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const pattern = document.getElementById("rule-pattern").value.trim();
+      const action = document.getElementById("rule-action").value;
       const scope = document.getElementById("rule-scope").value.trim() || "global";
       const note = document.getElementById("rule-note").value.trim();
       try {
         await api("/api/allowlist", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pattern, scope, note, enabled: true }),
+          body: JSON.stringify({ pattern, action, scope, note, enabled: true }),
         });
         document.getElementById("rule-pattern").value = "";
         document.getElementById("rule-note").value = "";
-        toast(`Added ${pattern}`, "success");
+        toast(`Added ${action} rule for ${pattern}`, "success");
         loadAllowlist();
       } catch (err) {
         toast(err.message, "error");
@@ -735,16 +887,17 @@
       e.preventDefault();
       const id = document.getElementById("edit-id").value;
       const pattern = document.getElementById("edit-pattern").value.trim();
+      const action = document.getElementById("edit-action").value;
       const scope = document.getElementById("edit-scope").value.trim() || "global";
       const note = document.getElementById("edit-note").value.trim();
       try {
         await api(`/api/allowlist/${id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pattern, scope, note }),
+          body: JSON.stringify({ pattern, action, scope, note }),
         });
         editModal.hidden = true;
-        toast(`Updated ${pattern}`, "success");
+        toast(`Updated ${pattern} (${action})`, "success");
         loadAllowlist();
       } catch (err) {
         toast(err.message, "error");

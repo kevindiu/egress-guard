@@ -1,6 +1,6 @@
 use crate::allowlist::{
     format_plaintext_allowlist, normalize_and_validate_pattern, normalize_scope,
-    parse_plaintext_allowlist, AllowlistStore,
+    parse_plaintext_allowlist, AllowlistStore, RuleAction,
 };
 use crate::auth::{auth_middleware, AuthConfig};
 use crate::db::{Database, DbError, LogFilter, TrafficLog};
@@ -40,9 +40,13 @@ pub struct AppState {
     pub auth: AuthConfig,
     pub proxy_ready: Arc<AtomicBool>,
     pub audit_mode: Arc<AtomicBool>,
+    pub default_allow: Arc<AtomicBool>,
+    pub auto_record_domains: Arc<AtomicBool>,
     pub active_connections: Arc<AtomicU64>,
     pub active_tunnels: Arc<AtomicU64>,
     pub metrics_public: bool,
+    pub allowed_http_ports: Vec<u16>,
+    pub allowed_connect_ports: Vec<u16>,
 }
 
 impl AppState {
@@ -259,6 +263,12 @@ async fn api_logs(State(state): State<AppState>, Query(query): Query<LogsQuery>)
 
 async fn api_stats(State(state): State<AppState>) -> Response {
     let audit_mode = state.audit_mode.load(Ordering::Acquire);
+    let default_action = if state.default_allow.load(Ordering::Acquire) {
+        "allow"
+    } else {
+        "deny"
+    };
+    let auto_record_domains = state.auto_record_domains.load(Ordering::Acquire);
     match state.db.get_stats().await {
         Ok(stats) => Json(json!({
             "total_allowed": stats.total_allowed,
@@ -268,38 +278,83 @@ async fn api_stats(State(state): State<AppState>) -> Response {
             "total_rules": stats.total_rules,
             "distinct_sources": stats.distinct_sources,
             "audit_mode": audit_mode,
+            "default_action": default_action,
+            "auto_record_domains": auto_record_domains,
         }))
         .into_response(),
         Err(e) => db_err_response(e),
     }
 }
 
-async fn api_settings_get(State(state): State<AppState>) -> Response {
-    Json(json!({
+fn settings_json(state: &AppState) -> serde_json::Value {
+    json!({
         "audit_mode": state.audit_mode.load(Ordering::Acquire),
+        "default_action": if state.default_allow.load(Ordering::Acquire) { "allow" } else { "deny" },
+        "auto_record_domains": state.auto_record_domains.load(Ordering::Acquire),
         "metrics_public": state.metrics_public,
-    }))
-    .into_response()
+        "allowed_http_ports": state.allowed_http_ports,
+        "allowed_connect_ports": state.allowed_connect_ports,
+    })
+}
+
+async fn api_settings_get(State(state): State<AppState>) -> Response {
+    Json(settings_json(&state)).into_response()
 }
 
 #[derive(Deserialize)]
 struct UpdateSettingsRequest {
     audit_mode: Option<bool>,
+    default_action: Option<String>,
+    auto_record_domains: Option<bool>,
 }
 
 async fn api_settings_update(
     State(state): State<AppState>,
     Json(payload): Json<UpdateSettingsRequest>,
 ) -> Response {
+    if let Some(ref action) = payload.default_action {
+        let allow = match action.trim().to_ascii_lowercase().as_str() {
+            "allow" => true,
+            "deny" => false,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "default_action must be 'allow' or 'deny'" })),
+                )
+                    .into_response();
+            }
+        };
+        state.default_allow.store(allow, Ordering::Release);
+        let val = if allow { "allow" } else { "deny" };
+        let _ = state
+            .db
+            .set_setting("default_action".to_string(), val.to_string())
+            .await;
+        info!(default_action = val, "default action updated via admin API");
+    }
+
+    if let Some(enabled) = payload.auto_record_domains {
+        state.auto_record_domains.store(enabled, Ordering::Release);
+        let _ = state
+            .db
+            .set_setting("auto_record_domains".to_string(), enabled.to_string())
+            .await;
+        info!(
+            auto_record_domains = enabled,
+            "auto_record_domains updated via admin API"
+        );
+    }
+
     if let Some(enabled) = payload.audit_mode {
         state.audit_mode.store(enabled, Ordering::Release);
+        let _ = state
+            .db
+            .set_setting("audit_mode".to_string(), enabled.to_string())
+            .await;
         info!(audit_mode = enabled, "audit mode updated via admin API");
     }
-    Json(json!({
-        "audit_mode": state.audit_mode.load(Ordering::Acquire),
-        "metrics_public": state.metrics_public,
-    }))
-    .into_response()
+
+    Json(settings_json(&state)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -513,9 +568,13 @@ struct CreateAllowlistRequest {
     #[serde(default)]
     scope: String,
     #[serde(default)]
+    action: String,
+    #[serde(default)]
     note: String,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default)]
+    upsert: bool,
 }
 
 fn default_true() -> bool {
@@ -538,20 +597,46 @@ async fn api_allowlist_create(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
         }
     };
+    let action = match RuleAction::parse(&payload.action) {
+        Ok(a) => a,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
 
-    match state
-        .db
-        .insert_allowlist(
-            pattern,
-            scope,
-            payload.note.trim().to_string(),
-            payload.enabled,
-        )
-        .await
-    {
+    let res = if payload.upsert {
+        state
+            .db
+            .upsert_allowlist(
+                pattern,
+                scope,
+                action,
+                payload.note.trim().to_string(),
+                payload.enabled,
+            )
+            .await
+    } else {
+        state
+            .db
+            .insert_rule(
+                pattern,
+                scope,
+                action,
+                payload.note.trim().to_string(),
+                payload.enabled,
+            )
+            .await
+    };
+
+    match res {
         Ok(rule) => {
             let _ = state.reload_allowlist().await;
-            (StatusCode::CREATED, Json(rule)).into_response()
+            let status = if payload.upsert {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            };
+            (status, Json(rule)).into_response()
         }
         Err(e) => db_err_response(e),
     }
@@ -561,6 +646,7 @@ async fn api_allowlist_create(
 struct UpdateAllowlistRequest {
     pattern: Option<String>,
     scope: Option<String>,
+    action: Option<String>,
     note: Option<String>,
     enabled: Option<bool>,
 }
@@ -590,11 +676,21 @@ async fn api_allowlist_update(
         None => None,
     };
 
+    let action = match payload.action {
+        Some(raw) => match RuleAction::parse(&raw) {
+            Ok(a) => Some(a),
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+            }
+        },
+        None => None,
+    };
+
     let note = payload.note.map(|n| n.trim().to_string());
 
     match state
         .db
-        .update_allowlist(id, pattern, scope, note, payload.enabled)
+        .update_allowlist(id, pattern, scope, action, note, payload.enabled)
         .await
     {
         Ok(rule) => {

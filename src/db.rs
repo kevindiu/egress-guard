@@ -1,4 +1,4 @@
-use crate::allowlist::{AllowlistRule, ImportEntry};
+use crate::allowlist::{AllowlistRule, ImportEntry, RuleAction};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -165,11 +165,17 @@ impl Database {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 pattern TEXT NOT NULL,
                 scope TEXT NOT NULL DEFAULT 'global',
+                action TEXT NOT NULL DEFAULT 'ALLOW',
                 note TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 UNIQUE(pattern, scope)
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS source_labels (
@@ -200,6 +206,21 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_traffic_logs_source ON traffic_logs(source_name);
             CREATE INDEX IF NOT EXISTS idx_traffic_logs_host ON traffic_logs(target_host);",
         )?;
+
+        // Backward-compatible migration for existing DBs created without `action`.
+        let has_action: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(allowlist_rules)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "action")
+        };
+        if !has_action {
+            conn.execute(
+                "ALTER TABLE allowlist_rules ADD COLUMN action TEXT NOT NULL DEFAULT 'ALLOW'",
+                [],
+            )?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(Some(conn))),
@@ -244,7 +265,7 @@ impl Database {
     pub async fn list_allowlist(&self) -> Result<Vec<AllowlistRule>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, pattern, scope, note, enabled, created_at, updated_at
+                "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
                  FROM allowlist_rules
                  ORDER BY pattern ASC, scope ASC",
             )?;
@@ -263,16 +284,28 @@ impl Database {
         note: String,
         enabled: bool,
     ) -> Result<AllowlistRule, DbError> {
+        self.insert_rule(pattern, scope, RuleAction::Allow, note, enabled)
+            .await
+    }
+
+    pub async fn insert_rule(
+        &self,
+        pattern: String,
+        scope: String,
+        action: RuleAction,
+        note: String,
+        enabled: bool,
+    ) -> Result<AllowlistRule, DbError> {
         self.with_conn(move |conn| {
             let now = Utc::now().to_rfc3339();
             conn.execute(
-                "INSERT INTO allowlist_rules (pattern, scope, note, enabled, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![pattern, scope, note, enabled as i64, now, now],
+                "INSERT INTO allowlist_rules (pattern, scope, action, note, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![pattern, scope, action.as_str(), note, enabled as i64, now, now],
             )?;
             let id = conn.last_insert_rowid();
             let rule = conn.query_row(
-                "SELECT id, pattern, scope, note, enabled, created_at, updated_at
+                "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
                  FROM allowlist_rules WHERE id = ?1",
                 params![id],
                 row_to_allowlist_rule,
@@ -282,18 +315,68 @@ impl Database {
         .await
     }
 
+    pub async fn upsert_allowlist(
+        &self,
+        pattern: String,
+        scope: String,
+        action: RuleAction,
+        note: String,
+        enabled: bool,
+    ) -> Result<AllowlistRule, DbError> {
+        self.with_conn(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO allowlist_rules (pattern, scope, action, note, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(pattern, scope) DO UPDATE SET
+                   action = excluded.action,
+                   note = CASE WHEN excluded.note != '' THEN excluded.note ELSE allowlist_rules.note END,
+                   enabled = excluded.enabled,
+                   updated_at = excluded.updated_at",
+                params![pattern, scope, action.as_str(), note, enabled as i64, now, now],
+            )?;
+            let rule = conn.query_row(
+                "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
+                 FROM allowlist_rules WHERE pattern = ?1 AND scope = ?2",
+                params![pattern, scope],
+                row_to_allowlist_rule,
+            )?;
+            Ok(rule)
+        })
+        .await
+    }
+
+    pub async fn record_discovered_domain(
+        &self,
+        pattern: String,
+        note: String,
+    ) -> Result<bool, DbError> {
+        self.with_conn(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            let changed = conn.execute(
+                "INSERT OR IGNORE INTO allowlist_rules
+                 (pattern, scope, action, note, enabled, created_at, updated_at)
+                 VALUES (?1, 'global', 'ALLOW', ?2, 1, ?3, ?4)",
+                params![pattern, note, now, now],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     pub async fn update_allowlist(
         &self,
         id: i64,
         pattern: Option<String>,
         scope: Option<String>,
+        action: Option<RuleAction>,
         note: Option<String>,
         enabled: Option<bool>,
     ) -> Result<AllowlistRule, DbError> {
         self.with_conn(move |conn| {
             let existing: AllowlistRule = conn
                 .query_row(
-                    "SELECT id, pattern, scope, note, enabled, created_at, updated_at
+                    "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
                      FROM allowlist_rules WHERE id = ?1",
                     params![id],
                     row_to_allowlist_rule,
@@ -303,17 +386,19 @@ impl Database {
 
             let new_pattern = pattern.unwrap_or(existing.pattern);
             let new_scope = scope.unwrap_or(existing.scope);
+            let new_action = action.unwrap_or(existing.action);
             let new_note = note.unwrap_or(existing.note);
             let new_enabled = enabled.unwrap_or(existing.enabled);
             let now = Utc::now().to_rfc3339();
 
             conn.execute(
                 "UPDATE allowlist_rules
-                 SET pattern = ?1, scope = ?2, note = ?3, enabled = ?4, updated_at = ?5
-                 WHERE id = ?6",
+                 SET pattern = ?1, scope = ?2, action = ?3, note = ?4, enabled = ?5, updated_at = ?6
+                 WHERE id = ?7",
                 params![
                     new_pattern,
                     new_scope,
+                    new_action.as_str(),
                     new_note,
                     new_enabled as i64,
                     now,
@@ -322,12 +407,38 @@ impl Database {
             )?;
 
             let updated = conn.query_row(
-                "SELECT id, pattern, scope, note, enabled, created_at, updated_at
+                "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
                  FROM allowlist_rules WHERE id = ?1",
                 params![id],
                 row_to_allowlist_rule,
             )?;
             Ok(updated)
+        })
+        .await
+    }
+
+    pub async fn get_setting(&self, key: String) -> Result<Option<String>, DbError> {
+        self.with_conn(move |conn| {
+            let val = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(val)
+        })
+        .await
+    }
+
+    pub async fn set_setting(&self, key: String, value: String) -> Result<(), DbError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -356,9 +467,16 @@ impl Database {
             for entry in entries {
                 let changed = tx.execute(
                     "INSERT OR IGNORE INTO allowlist_rules
-                     (pattern, scope, note, enabled, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, 1, ?4, ?5)",
-                    params![entry.pattern, entry.scope, entry.note, now, now],
+                     (pattern, scope, action, note, enabled, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+                    params![
+                        entry.pattern,
+                        entry.scope,
+                        entry.action.as_str(),
+                        entry.note,
+                        now,
+                        now
+                    ],
                 )?;
                 if changed > 0 {
                     inserted += 1;
@@ -386,9 +504,16 @@ impl Database {
             for entry in entries {
                 let changed = tx.execute(
                     "INSERT OR IGNORE INTO allowlist_rules
-                     (pattern, scope, note, enabled, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, 1, ?4, ?5)",
-                    params![entry.pattern, entry.scope, entry.note, now, now],
+                     (pattern, scope, action, note, enabled, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+                    params![
+                        entry.pattern,
+                        entry.scope,
+                        entry.action.as_str(),
+                        entry.note,
+                        now,
+                        now
+                    ],
                 )?;
                 inserted += changed;
             }
@@ -831,15 +956,18 @@ fn prune_logs_sync(conn: &mut Connection, max_rows: usize) -> Result<usize, rusq
 }
 
 fn row_to_allowlist_rule(row: &rusqlite::Row<'_>) -> Result<AllowlistRule, rusqlite::Error> {
-    let enabled: i64 = row.get(4)?;
+    let action_str: String = row.get(3)?;
+    let action = RuleAction::parse(&action_str).unwrap_or(RuleAction::Allow);
+    let enabled: i64 = row.get(5)?;
     Ok(AllowlistRule {
         id: row.get(0)?,
         pattern: row.get(1)?,
         scope: row.get(2)?,
-        note: row.get(3)?,
+        action,
+        note: row.get(4)?,
         enabled: enabled != 0,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
     })
 }
 
@@ -923,10 +1051,73 @@ mod tests {
         let seed = vec![ImportEntry {
             pattern: "api.telegram.org".to_string(),
             scope: "global".to_string(),
+            action: RuleAction::Allow,
             note: "seeded".to_string(),
         }];
         assert_eq!(db.seed_if_empty(seed.clone()).await.unwrap(), 1);
         assert_eq!(db.seed_if_empty(seed).await.unwrap(), 0);
         assert_eq!(db.list_allowlist().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_schema_and_persists_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE allowlist_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pattern TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    note TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(pattern, scope)
+                );
+                INSERT INTO allowlist_rules (pattern, scope, note, enabled, created_at, updated_at)
+                VALUES ('old.example.com', 'global', 'legacy', 1, 't', 't');",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path, 100).unwrap();
+        let rules = db.list_allowlist().await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].action, RuleAction::Allow);
+
+        let upserted = db
+            .upsert_allowlist(
+                "old.example.com".to_string(),
+                "global".to_string(),
+                RuleAction::Deny,
+                String::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upserted.action, RuleAction::Deny);
+        assert_eq!(upserted.note, "legacy");
+
+        assert!(db
+            .record_discovered_domain("new.example.com".to_string(), "auto".to_string())
+            .await
+            .unwrap());
+        assert!(!db
+            .record_discovered_domain("new.example.com".to_string(), "auto".to_string())
+            .await
+            .unwrap());
+
+        db.set_setting("default_action".to_string(), "allow".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_setting("default_action".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("allow")
+        );
     }
 }

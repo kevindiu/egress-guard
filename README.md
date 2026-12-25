@@ -89,16 +89,26 @@ api.telegram.org
 | `LOG_RETENTION_ROWS` | `10000` | Maximum traffic log rows retained in SQLite |
 | `RDNS_TTL_SECS` | `60` | Cache TTL for reverse DNS source identification |
 | `PROXY_CONNECT_TIMEOUT_SECS` | `10` | DNS resolution and upstream TCP connect timeout |
-| `AUDIT_MODE` | `false` | Log unallowlisted domains as `WOULD_DENY` instead of blocking (SSRF & port blocks stay enforced) |
+| `AUDIT_MODE` | `false` | Log unallowlisted domains as `WOULD_DENY` instead of blocking (SSRF, port, and explicit `DENY` rules stay enforced) |
+| `DEFAULT_ACTION` | `deny` | Default action when no rule matches (`deny` for allowlist mode, `allow` for record-and-block mode) |
+| `AUTO_RECORD_DOMAINS` | `false` | In `DEFAULT_ACTION=allow` mode, auto-save newly accessed domains as `ALLOW` rules so any host can be flipped to `DENY` in one click |
+| `ALLOWED_HTTP_PORTS` | `80,443` | Comma-separated allowed destination ports for plain HTTP requests |
+| `ALLOWED_CONNECT_PORTS` | `443` | Comma-separated allowed destination ports for HTTPS `CONNECT` tunnels |
 | `NORMALIZE_COMPOSE_NAMES` | `true` | Simplify Docker Compose PTR names (e.g. `stack-hermes-1` → `hermes`) |
 | `METRICS_PUBLIC` | `false` | Expose Prometheus `GET /metrics` without authentication |
 | `RUST_LOG` | `info` | Tracing log filter (`error`, `warn`, `info`, `debug`) |
+
+### Flexible Policy Workflow (No Hardcoding)
+
+- **Empty by default**: no domains are pre-allowed unless you provide `ALLOWLIST_SEED_FILE` or add rules via UI/API.
+- **Default-Allow + Auto-Record**: set `DEFAULT_ACTION=allow` and `AUTO_RECORD_DOMAINS=true` (or toggle both in the Web UI topbar). New domains are allowed and automatically recorded in **Rules** as `ALLOW` — click the `ALLOW` pill (or **Block** on any Live Traffic row) to flip any domain to `DENY` immediately. Explicit `DENY` rules (`!domain` in plain-text import/export) always override `ALLOW` rules and `default_allow`.
+- **Switch back anytime**: once discovered domains are recorded, toggle `Policy` back to `Deny-Default` with zero restart.
 
 ### Metrics & Operations
 
 - **Prometheus metrics**: `GET /api/metrics` (authenticated) and `GET /metrics` (authenticated unless `METRICS_PUBLIC=true`) expose `egress_guard_up`, `egress_guard_audit_mode`, `egress_guard_active_connections`, `egress_guard_active_tunnels`, `egress_guard_allowlist_rules_active`, `egress_guard_requests_total`, `egress_guard_bytes_sent_total`, and `egress_guard_bytes_received_total`.
 - **Log export & clear**: `GET /api/logs/export?format=csv|json` downloads filtered logs; `DELETE /api/logs` clears traffic history.
-- **Audit mode live toggle**: `GET /api/settings` and `PATCH /api/settings` (`{"audit_mode": true|false}`) toggle Audit Mode without restarting.
+- **Live policy settings**: `GET /api/settings` and `PATCH /api/settings` (`default_action`, `auto_record_domains`, `audit_mode`) persist to SQLite and apply immediately without restarting.
 
 ## Local Development & Testing
 

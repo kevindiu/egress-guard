@@ -83,7 +83,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         cfg.session_secret.as_deref(),
         cfg.cookie_secure,
     );
-    let policy = ProxyPolicy::strict(cfg.proxy_connect_timeout);
+
+    // Persisted UI settings override env defaults when present.
+    let default_allow = match db.get_setting("default_action".to_string()).await? {
+        Some(v) if v.eq_ignore_ascii_case("allow") => true,
+        Some(v) if v.eq_ignore_ascii_case("deny") => false,
+        _ => cfg.default_allow,
+    };
+    let auto_record_domains = match db.get_setting("auto_record_domains".to_string()).await? {
+        Some(v) => v.eq_ignore_ascii_case("true"),
+        None => cfg.auto_record_domains,
+    };
+    let audit_mode = match db.get_setting("audit_mode".to_string()).await? {
+        Some(v) => v.eq_ignore_ascii_case("true"),
+        None => cfg.audit_mode,
+    };
+
+    info!(
+        default_action = if default_allow { "allow" } else { "deny" },
+        auto_record_domains,
+        audit_mode,
+        http_ports = ?cfg.allowed_http_ports,
+        connect_ports = ?cfg.allowed_connect_ports,
+        "effective proxy policy loaded"
+    );
+
+    let policy = ProxyPolicy::with_ports(
+        cfg.allowed_http_ports.clone(),
+        cfg.allowed_connect_ports.clone(),
+        cfg.proxy_connect_timeout,
+    );
     let resolver = Arc::new(SystemDnsResolver);
 
     let (app_state, proxy_ctx) = init_state_with_options(
@@ -93,9 +122,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         resolver,
         RuntimeOptions {
             rdns_ttl: cfg.rdns_ttl,
-            audit_mode: cfg.audit_mode,
+            audit_mode,
             normalize_compose_names: cfg.normalize_compose_names,
             metrics_public: cfg.metrics_public,
+            default_allow,
+            auto_record_domains,
         },
     )
     .await?;

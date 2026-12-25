@@ -19,6 +19,10 @@ pub struct Config {
     pub audit_mode: bool,
     pub normalize_compose_names: bool,
     pub metrics_public: bool,
+    pub default_allow: bool,
+    pub auto_record_domains: bool,
+    pub allowed_http_ports: Vec<u16>,
+    pub allowed_connect_ports: Vec<u16>,
 }
 
 impl Config {
@@ -40,6 +44,10 @@ impl Config {
         let audit_mode = env_bool("AUDIT_MODE", false)?;
         let normalize_compose_names = env_bool("NORMALIZE_COMPOSE_NAMES", true)?;
         let metrics_public = env_bool("METRICS_PUBLIC", false)?;
+        let default_allow = env_default_action("DEFAULT_ACTION", false)?;
+        let auto_record_domains = env_bool("AUTO_RECORD_DOMAINS", false)?;
+        let allowed_http_ports = env_ports("ALLOWED_HTTP_PORTS", &[80, 443])?;
+        let allowed_connect_ports = env_ports("ALLOWED_CONNECT_PORTS", &[443])?;
 
         Ok(Self {
             proxy_bind,
@@ -57,6 +65,10 @@ impl Config {
             audit_mode,
             normalize_compose_names,
             metrics_public,
+            default_allow,
+            auto_record_domains,
+            allowed_http_ports,
+            allowed_connect_ports,
         })
     }
 }
@@ -87,5 +99,46 @@ fn env_bool(key: &str, default: bool) -> Result<bool, String> {
             "0" | "false" | "no" | "off" => Ok(false),
             _ => Err(format!("invalid boolean for {key}: {raw:?}")),
         },
+    }
+}
+
+fn env_default_action(key: &str, default_allow: bool) -> Result<bool, String> {
+    match env_string(key) {
+        None => Ok(default_allow),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "allow" => Ok(true),
+            "deny" => Ok(false),
+            _ => Err(format!(
+                "invalid value for {key} ({raw:?}): expected 'allow' or 'deny'"
+            )),
+        },
+    }
+}
+
+fn env_ports(key: &str, defaults: &[u16]) -> Result<Vec<u16>, String> {
+    match env_string(key) {
+        None => Ok(defaults.to_vec()),
+        Some(raw) => {
+            let mut ports = Vec::new();
+            for item in raw.split(',') {
+                let t = item.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let p = t
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid port in {key} ({t:?}): {e}"))?;
+                if p == 0 {
+                    return Err(format!("port 0 is not allowed in {key}"));
+                }
+                if !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+            if ports.is_empty() {
+                return Err(format!("{key} must contain at least one valid port"));
+            }
+            Ok(ports)
+        }
     }
 }

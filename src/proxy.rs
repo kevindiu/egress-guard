@@ -1,4 +1,6 @@
-use crate::allowlist::{normalize_host, AllowlistStore};
+use crate::allowlist::{
+    normalize_and_validate_pattern, normalize_host, AllowlistStore, PolicyOutcome,
+};
 use crate::db::{Database, NewTrafficLog, TrafficLog};
 use crate::source::SourceResolver;
 use crate::ssrf::{resolve_and_dial, DialError, DnsResolver, ProxyPolicy};
@@ -12,6 +14,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use std::collections::HashSet;
 use std::io;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,6 +39,8 @@ pub struct ProxyContext {
     pub resolver: Arc<dyn DnsResolver>,
     pub ready: Arc<AtomicBool>,
     pub audit_mode: Arc<AtomicBool>,
+    pub default_allow: Arc<AtomicBool>,
+    pub auto_record_domains: Arc<AtomicBool>,
     pub active_connections: Arc<AtomicU64>,
     pub active_tunnels: Arc<AtomicU64>,
 }
@@ -231,30 +236,57 @@ async fn handle_connect(
         return text_response(StatusCode::FORBIDDEN, "port_denied\n");
     }
 
-    let allowlist_allowed = ctx.allowlist.is_allowed(&host, client_ip, &source_name);
-    let (decision, reason) = if allowlist_allowed {
-        ("ALLOWED", "allowlist_match")
-    } else if ctx.audit_mode.load(Ordering::Acquire) {
-        ("WOULD_DENY", "audit_not_in_allowlist")
-    } else {
-        emit_log(
-            &ctx,
-            NewTrafficLog {
-                source_ip: client_ip.to_string(),
-                source_name,
-                method: "CONNECT".to_string(),
-                target_host: host,
-                target_port: port,
-                decision: "DENIED".to_string(),
-                reason: "not_in_allowlist".to_string(),
-                status_code: Some(StatusCode::FORBIDDEN.as_u16()),
-                bytes_sent: 0,
-                bytes_received: 0,
-                duration_ms: start.elapsed().as_millis() as u64,
-            },
-        )
-        .await;
-        return text_response(StatusCode::FORBIDDEN, "not_in_allowlist\n");
+    let default_allow = ctx.default_allow.load(Ordering::Acquire);
+    let outcome = ctx
+        .allowlist
+        .evaluate(&host, client_ip, &source_name, default_allow);
+    let (decision, reason) = match outcome {
+        PolicyOutcome::AllowRule => ("ALLOWED", outcome.reason()),
+        PolicyOutcome::AllowDefault => ("ALLOWED", outcome.reason()),
+        PolicyOutcome::DenyRule => {
+            emit_log(
+                &ctx,
+                NewTrafficLog {
+                    source_ip: client_ip.to_string(),
+                    source_name,
+                    method: "CONNECT".to_string(),
+                    target_host: host,
+                    target_port: port,
+                    decision: "DENIED".to_string(),
+                    reason: outcome.reason().to_string(),
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                },
+            )
+            .await;
+            return text_response(StatusCode::FORBIDDEN, "blocked_by_rule\n");
+        }
+        PolicyOutcome::DenyDefault => {
+            if ctx.audit_mode.load(Ordering::Acquire) {
+                ("WOULD_DENY", "audit_not_in_allowlist")
+            } else {
+                emit_log(
+                    &ctx,
+                    NewTrafficLog {
+                        source_ip: client_ip.to_string(),
+                        source_name,
+                        method: "CONNECT".to_string(),
+                        target_host: host,
+                        target_port: port,
+                        decision: "DENIED".to_string(),
+                        reason: outcome.reason().to_string(),
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        bytes_sent: 0,
+                        bytes_received: 0,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    },
+                )
+                .await;
+                return text_response(StatusCode::FORBIDDEN, "not_in_allowlist\n");
+            }
+        }
     };
 
     let (mut upstream, _addr) =
@@ -282,6 +314,10 @@ async fn handle_connect(
                 return text_response(status, &format!("{reason}\n"));
             }
         };
+
+    if outcome == PolicyOutcome::AllowDefault && ctx.auto_record_domains.load(Ordering::Acquire) {
+        maybe_record_discovered_domain(&ctx, &host, &source_name);
+    }
 
     let log_id = emit_log(
         &ctx,
@@ -419,30 +455,57 @@ async fn handle_http(
         return text_response(StatusCode::FORBIDDEN, "port_denied\n");
     }
 
-    let allowlist_allowed = ctx.allowlist.is_allowed(&host, client_ip, &source_name);
-    let (decision, reason) = if allowlist_allowed {
-        ("ALLOWED", "allowlist_match")
-    } else if ctx.audit_mode.load(Ordering::Acquire) {
-        ("WOULD_DENY", "audit_not_in_allowlist")
-    } else {
-        emit_log(
-            &ctx,
-            NewTrafficLog {
-                source_ip: client_ip.to_string(),
-                source_name,
-                method: method_str,
-                target_host: host,
-                target_port: port,
-                decision: "DENIED".to_string(),
-                reason: "not_in_allowlist".to_string(),
-                status_code: Some(StatusCode::FORBIDDEN.as_u16()),
-                bytes_sent: 0,
-                bytes_received: 0,
-                duration_ms: start.elapsed().as_millis() as u64,
-            },
-        )
-        .await;
-        return text_response(StatusCode::FORBIDDEN, "not_in_allowlist\n");
+    let default_allow = ctx.default_allow.load(Ordering::Acquire);
+    let outcome = ctx
+        .allowlist
+        .evaluate(&host, client_ip, &source_name, default_allow);
+    let (decision, reason) = match outcome {
+        PolicyOutcome::AllowRule => ("ALLOWED", outcome.reason()),
+        PolicyOutcome::AllowDefault => ("ALLOWED", outcome.reason()),
+        PolicyOutcome::DenyRule => {
+            emit_log(
+                &ctx,
+                NewTrafficLog {
+                    source_ip: client_ip.to_string(),
+                    source_name,
+                    method: method_str,
+                    target_host: host,
+                    target_port: port,
+                    decision: "DENIED".to_string(),
+                    reason: outcome.reason().to_string(),
+                    status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                },
+            )
+            .await;
+            return text_response(StatusCode::FORBIDDEN, "blocked_by_rule\n");
+        }
+        PolicyOutcome::DenyDefault => {
+            if ctx.audit_mode.load(Ordering::Acquire) {
+                ("WOULD_DENY", "audit_not_in_allowlist")
+            } else {
+                emit_log(
+                    &ctx,
+                    NewTrafficLog {
+                        source_ip: client_ip.to_string(),
+                        source_name,
+                        method: method_str,
+                        target_host: host,
+                        target_port: port,
+                        decision: "DENIED".to_string(),
+                        reason: outcome.reason().to_string(),
+                        status_code: Some(StatusCode::FORBIDDEN.as_u16()),
+                        bytes_sent: 0,
+                        bytes_received: 0,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    },
+                )
+                .await;
+                return text_response(StatusCode::FORBIDDEN, "not_in_allowlist\n");
+            }
+        }
     };
 
     let (upstream, _addr) =
@@ -470,6 +533,10 @@ async fn handle_http(
                 return text_response(status, &format!("{reason}\n"));
             }
         };
+
+    if outcome == PolicyOutcome::AllowDefault && ctx.auto_record_domains.load(Ordering::Acquire) {
+        maybe_record_discovered_domain(&ctx, &host, &source_name);
+    }
 
     let bytes_sent = Arc::new(AtomicU64::new(0));
     let bytes_received = Arc::new(AtomicU64::new(0));
@@ -691,6 +758,31 @@ async fn emit_log(ctx: &ProxyContext, entry: NewTrafficLog) -> Option<i64> {
             None
         }
     }
+}
+
+fn maybe_record_discovered_domain(ctx: &ProxyContext, host: &str, source_name: &str) {
+    if host.parse::<IpAddr>().is_ok() {
+        return;
+    }
+    let Ok(pattern) = normalize_and_validate_pattern(host) else {
+        return;
+    };
+    let db = ctx.db.clone();
+    let allowlist = ctx.allowlist.clone();
+    let note = format!("auto-recorded from {source_name}");
+    tokio::spawn(async move {
+        match db.record_discovered_domain(pattern, note).await {
+            Ok(true) => {
+                if let Ok(rules) = db.list_allowlist().await {
+                    allowlist.replace(rules);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                debug!(error = %e, "failed to auto-record discovered domain");
+            }
+        }
+    });
 }
 
 fn empty_body() -> ProxyBody {

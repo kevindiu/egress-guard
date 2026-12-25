@@ -128,9 +128,18 @@ pub struct ProxyPolicy {
 
 impl ProxyPolicy {
     pub fn strict(connect_timeout: Duration) -> Self {
+        Self::with_ports(vec![80, 443], vec![443], connect_timeout)
+    }
+
+    /// Creates a policy with custom allowed ports while always keeping SSRF blocking enabled.
+    pub fn with_ports(
+        http_ports: Vec<u16>,
+        connect_ports: Vec<u16>,
+        connect_timeout: Duration,
+    ) -> Self {
         Self {
-            http_ports: vec![80, 443],
-            connect_ports: vec![443],
+            http_ports,
+            connect_ports,
             block_private_ips: true,
             connect_timeout,
         }

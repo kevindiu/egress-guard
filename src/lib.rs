@@ -26,6 +26,8 @@ pub struct RuntimeOptions {
     pub audit_mode: bool,
     pub normalize_compose_names: bool,
     pub metrics_public: bool,
+    pub default_allow: bool,
+    pub auto_record_domains: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -35,6 +37,8 @@ impl Default for RuntimeOptions {
             audit_mode: false,
             normalize_compose_names: true,
             metrics_public: false,
+            default_allow: false,
+            auto_record_domains: false,
         }
     }
 }
@@ -76,6 +80,8 @@ pub async fn init_state_with_options(
     let (events_tx, _) = broadcast::channel::<TrafficLog>(1024);
     let ready = Arc::new(AtomicBool::new(false));
     let audit_mode = Arc::new(AtomicBool::new(options.audit_mode));
+    let default_allow = Arc::new(AtomicBool::new(options.default_allow));
+    let auto_record_domains = Arc::new(AtomicBool::new(options.auto_record_domains));
     let active_connections = Arc::new(AtomicU64::new(0));
     let active_tunnels = Arc::new(AtomicU64::new(0));
 
@@ -87,9 +93,13 @@ pub async fn init_state_with_options(
         auth,
         proxy_ready: ready.clone(),
         audit_mode: audit_mode.clone(),
+        default_allow: default_allow.clone(),
+        auto_record_domains: auto_record_domains.clone(),
         active_connections: active_connections.clone(),
         active_tunnels: active_tunnels.clone(),
         metrics_public: options.metrics_public,
+        allowed_http_ports: policy.http_ports.clone(),
+        allowed_connect_ports: policy.connect_ports.clone(),
     };
 
     let proxy_ctx = ProxyContext {
@@ -101,6 +111,8 @@ pub async fn init_state_with_options(
         resolver,
         ready,
         audit_mode,
+        default_allow,
+        auto_record_domains,
         active_connections,
         active_tunnels,
     };

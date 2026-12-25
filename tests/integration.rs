@@ -651,3 +651,204 @@ async fn audit_mode_metrics_export_and_clear_logs() {
     let _ = shutdown_tx.send(true);
     let _ = proxy_task.await;
 }
+
+#[tokio::test]
+async fn default_allow_auto_record_and_deny_override() {
+    let upstream = start_mock_http_server().await;
+    let mut records = HashMap::new();
+    records.insert("fresh.example.com".to_string(), vec![upstream]);
+    records.insert("ads.example.com".to_string(), vec![upstream]);
+    records.insert(
+        "private.example.com".to_string(),
+        vec!["127.0.0.1:80".parse().unwrap()],
+    );
+
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    let auth = AuthConfig::new(None, Some("test-secret"), false);
+    let policy = ProxyPolicy::for_testing(vec![upstream.port()], vec![upstream.port()], false);
+    let resolver = Arc::new(MapResolver {
+        records: records.clone(),
+    });
+
+    let (app_state, proxy_ctx) = egress_guard::init_state_with_options(
+        db.clone(),
+        auth.clone(),
+        policy,
+        resolver,
+        egress_guard::RuntimeOptions {
+            default_allow: true,
+            auto_record_domains: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let proxy_task = tokio::spawn(serve_proxy(proxy_listener, proxy_ctx, shutdown_rx));
+
+    // 1. Default-allow passes unknown domain through and auto-records ALLOW rule
+    let req_fresh = format!(
+        "GET http://fresh.example.com:{}/hi HTTP/1.1\r\nHost: fresh.example.com:{}\r\nConnection: close\r\n\r\n",
+        upstream.port(),
+        upstream.port()
+    );
+    let resp = send_raw_http(proxy_addr, &req_fresh).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "expected 200: {resp}");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let rules = db.list_allowlist().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].pattern, "fresh.example.com");
+    assert_eq!(rules[0].action, egress_guard::allowlist::RuleAction::Allow);
+    let fresh_id = rules[0].id;
+
+    let logs = db
+        .query_logs(LogFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.items[0].decision, "ALLOWED");
+    assert_eq!(logs.items[0].reason, "default_allow");
+
+    // 2. Flip auto-recorded rule to DENY via PATCH -> immediately blocked (403 blocked_by_rule)
+    let app = build_router(app_state);
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/allowlist/{fresh_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "action": "DENY" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let blocked = send_raw_http(proxy_addr, &req_fresh).await;
+    assert!(blocked.starts_with("HTTP/1.1 403"));
+    assert!(blocked.contains("blocked_by_rule"));
+
+    // 3. Explicit DENY rule overrides wildcard ALLOW rule (via upsert)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/allowlist")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "pattern": ".example.com", "action": "ALLOW", "upsert": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/allowlist")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "pattern": "ads.example.com", "action": "DENY", "upsert": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let req_ads = format!(
+        "GET http://ads.example.com:{}/ HTTP/1.1\r\nHost: ads.example.com:{}\r\nConnection: close\r\n\r\n",
+        upstream.port(),
+        upstream.port()
+    );
+    let ads_resp = send_raw_http(proxy_addr, &req_ads).await;
+    assert!(ads_resp.starts_with("HTTP/1.1 403"));
+    assert!(ads_resp.contains("blocked_by_rule"));
+
+    // 4. Settings PATCH persists in SQLite
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "default_action": "deny", "auto_record_domains": false }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        db.get_setting("default_action".to_string())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("deny")
+    );
+    assert_eq!(
+        db.get_setting("auto_record_domains".to_string())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = proxy_task.await;
+
+    // 5. Verify SSRF & port blocks stay strictly enforced even in default_allow mode
+    let strict_db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    let strict_policy = ProxyPolicy::strict(Duration::from_secs(2));
+    let (_s_state, strict_ctx) = egress_guard::init_state_with_options(
+        strict_db,
+        auth,
+        strict_policy,
+        Arc::new(MapResolver { records }),
+        egress_guard::RuntimeOptions {
+            default_allow: true,
+            auto_record_domains: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s_addr = s_listener.local_addr().unwrap();
+    let (s_tx, s_rx) = watch::channel(false);
+    let s_task = tokio::spawn(serve_proxy(s_listener, strict_ctx, s_rx));
+
+    let ssrf_resp = send_raw_http(
+        s_addr,
+        "GET http://private.example.com/ HTTP/1.1\r\nHost: private.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(ssrf_resp.starts_with("HTTP/1.1 403"));
+    assert!(ssrf_resp.contains("private_ip_blocked"));
+
+    let port_resp = send_raw_http(
+        s_addr,
+        "GET http://fresh.example.com:8080/ HTTP/1.1\r\nHost: fresh.example.com:8080\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(port_resp.starts_with("HTTP/1.1 403"));
+    assert!(port_resp.contains("port_denied"));
+
+    let _ = s_tx.send(true);
+    let _ = s_task.await;
+}
