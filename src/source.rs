@@ -241,9 +241,11 @@ mod tests {
                 .as_deref(),
             Some("app-net")
         );
-        assert!(resolver
-            .lookup_override("172.21.0.9".parse().unwrap())
-            .is_none());
+        assert!(
+            resolver
+                .lookup_override("172.21.0.9".parse().unwrap())
+                .is_none()
+        );
     }
 
     #[test]

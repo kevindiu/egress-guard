@@ -1,14 +1,14 @@
 use crate::allowlist::{
-    normalize_and_validate_pattern, normalize_host, AllowlistStore, PolicyOutcome,
+    AllowlistStore, PolicyOutcome, normalize_and_validate_pattern, normalize_host,
 };
 use crate::db::{Database, NewTrafficLog, TrafficLog};
 use crate::source::SourceResolver;
-use crate::ssrf::{resolve_and_dial, DialError, DnsResolver, ProxyPolicy};
+use crate::ssrf::{DialError, DnsResolver, ProxyPolicy, resolve_and_dial};
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Body, Frame, Incoming};
-use hyper::header::{HeaderName, HeaderValue, HOST};
+use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -17,13 +17,13 @@ use std::io;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -404,14 +404,13 @@ async fn handle_connect(
                 let sent = bytes_sent.load(Ordering::Relaxed);
                 let received = bytes_received.load(Ordering::Relaxed);
                 let duration_ms = start.elapsed().as_millis() as u64;
-                if let Some(id) = log_id {
-                    if let Ok(Some(updated)) = ctx_clone
+                if let Some(id) = log_id
+                    && let Ok(Some(updated)) = ctx_clone
                         .db
                         .update_log_metrics(id, sent, received, duration_ms)
                         .await
-                    {
-                        let _ = ctx_clone.events_tx.send(updated);
-                    }
+                {
+                    let _ = ctx_clone.events_tx.send(updated);
                 }
             }
             Err(e) => {
@@ -436,27 +435,27 @@ async fn handle_http(
     let source_name = ctx.sources.resolve(client_ip).await;
     let method_str = req.method().to_string();
 
-    if let Some(scheme) = req.uri().scheme_str() {
-        if !scheme.eq_ignore_ascii_case("http") {
-            emit_log(
-                &ctx,
-                NewTrafficLog {
-                    source_ip: client_ip.to_string(),
-                    source_name,
-                    method: method_str,
-                    target_host: req.uri().host().unwrap_or("").to_string(),
-                    target_port: req.uri().port_u16().unwrap_or(0),
-                    decision: "DENIED".to_string(),
-                    reason: "unsupported_scheme".to_string(),
-                    status_code: Some(StatusCode::BAD_REQUEST.as_u16()),
-                    bytes_sent: 0,
-                    bytes_received: 0,
-                    duration_ms: start.elapsed().as_millis() as u64,
-                },
-            )
-            .await;
-            return text_response(StatusCode::BAD_REQUEST, "only http:// is supported\n");
-        }
+    if let Some(scheme) = req.uri().scheme_str()
+        && !scheme.eq_ignore_ascii_case("http")
+    {
+        emit_log(
+            &ctx,
+            NewTrafficLog {
+                source_ip: client_ip.to_string(),
+                source_name,
+                method: method_str,
+                target_host: req.uri().host().unwrap_or("").to_string(),
+                target_port: req.uri().port_u16().unwrap_or(0),
+                decision: "DENIED".to_string(),
+                reason: "unsupported_scheme".to_string(),
+                status_code: Some(StatusCode::BAD_REQUEST.as_u16()),
+                bytes_sent: 0,
+                bytes_received: 0,
+                duration_ms: start.elapsed().as_millis() as u64,
+            },
+        )
+        .await;
+        return text_response(StatusCode::BAD_REQUEST, "only http:// is supported\n");
     }
 
     let (host, port) = match extract_http_target(&req) {
@@ -731,10 +730,10 @@ fn strip_hop_by_hop_headers(headers: &mut hyper::HeaderMap) {
         if let Ok(s) = val.to_str() {
             for token in s.split(',') {
                 let t = token.trim();
-                if !t.is_empty() {
-                    if let Ok(name) = HeaderName::from_bytes(t.as_bytes()) {
-                        dynamic_names.insert(name);
-                    }
+                if !t.is_empty()
+                    && let Ok(name) = HeaderName::from_bytes(t.as_bytes())
+                {
+                    dynamic_names.insert(name);
                 }
             }
         }

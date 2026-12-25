@@ -1,13 +1,13 @@
 use crate::allowlist::{
-    format_plaintext_allowlist, normalize_and_validate_pattern, normalize_scope,
-    parse_plaintext_allowlist, AllowlistStore, RuleAction,
+    AllowlistStore, RuleAction, format_plaintext_allowlist, normalize_and_validate_pattern,
+    normalize_scope, parse_plaintext_allowlist,
 };
-use crate::auth::{auth_middleware, AuthConfig};
+use crate::auth::{AuthConfig, auth_middleware};
 use crate::db::{Database, DbError, LogFilter, TrafficLog};
-use crate::source::{parse_cidr_or_ip, SourceResolver};
+use crate::source::{SourceResolver, parse_cidr_or_ip};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -18,13 +18,13 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
 use tracing::info;
 
 #[derive(RustEmbed)]

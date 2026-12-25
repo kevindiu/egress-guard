@@ -1,6 +1,6 @@
 use crate::allowlist::{AllowlistRule, ImportEntry, RuleAction};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -138,12 +138,12 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path, retention_rows: usize) -> Result<Self, DbError> {
-        if path != Path::new(":memory:") {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() && !parent.exists() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
+        if path != Path::new(":memory:")
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
 
         let conn = if path == Path::new(":memory:") {
@@ -1100,14 +1100,16 @@ mod tests {
         assert_eq!(upserted.action, RuleAction::Deny);
         assert_eq!(upserted.note, "legacy");
 
-        assert!(db
-            .record_discovered_domain("new.example.com".to_string(), "auto".to_string())
-            .await
-            .unwrap());
-        assert!(!db
-            .record_discovered_domain("new.example.com".to_string(), "auto".to_string())
-            .await
-            .unwrap());
+        assert!(
+            db.record_discovered_domain("new.example.com".to_string(), "auto".to_string())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.record_discovered_domain("new.example.com".to_string(), "auto".to_string())
+                .await
+                .unwrap()
+        );
 
         db.set_setting("default_action".to_string(), "allow".to_string())
             .await

@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use egress_guard::admin::{build_router, serve_admin};
 use egress_guard::auth::AuthConfig;
 use egress_guard::db::{Database, LogFilter};
@@ -7,7 +7,7 @@ use egress_guard::init_state;
 use egress_guard::proxy::serve_proxy;
 use egress_guard::ssrf::{DnsResolver, ProxyPolicy, ResolveFuture};
 use http_body_util::BodyExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;

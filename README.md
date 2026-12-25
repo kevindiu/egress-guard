@@ -17,7 +17,7 @@ Written in Rust and packaged as a minimal static multi-arch image (`ghcr.io/kevi
 
 ## Docker Compose Example
 
-> **Note:** `gcr.io/distroless/static-debian12:nonroot` runs as UID/GID `65532:65532`. Ensure your `/data` bind mount or volume is writable by UID `65532`.
+> **Note:** `gcr.io/distroless/static-debian13:nonroot` runs as UID/GID `65532:65532`. Ensure your `/data` bind mount or volume is writable by UID `65532`.
 
 ```yaml
 services:
@@ -121,9 +121,10 @@ api.telegram.org
 
 ### Automated Updates
 
-- **Update workflow** (`.github/workflows/update-deps.yml`): runs weekly (Monday 03:00 UTC) or manually via `workflow_dispatch` to check for a new stable Rust release (updating `rust-toolchain.toml`, `Cargo.toml`, and `Dockerfile` only after verifying `rust:<version>-bookworm` exists on Docker Hub), run `cargo update`, verify `fmt`/`clippy`/`test`, and open a Pull Request.
-- **Dependabot** (`.github/dependabot.yml`): weekly grouped PRs for `cargo`, `docker`, and pinned `github-actions`.
+- **Update workflow** (`.github/workflows/update-deps.yml`): runs weekly (Monday 03:00 UTC) or manually via `workflow_dispatch` to check for a new stable Rust release and builder image digest rebuilds (updating `rust-toolchain.toml`, `Cargo.toml`, and `Dockerfile` only after verifying `rust:<version>-trixie` exists on Docker Hub), check `dtolnay/rust-toolchain` commit SHA, run `cargo update`, verify `fmt`/`clippy`/`test` and `docker buildx build --platform linux/amd64`, and open a Pull Request with a summary of changed crates.
+- **Dependabot** (`.github/dependabot.yml`): runs weekly on Thursday 03:00 UTC (staggered from `update-deps.yml` to avoid `Cargo.lock` conflicts) for `cargo` (grouped minor/patch), `docker` (`distroless` digest updates; `rust` is ignored because `update-deps.yml` manages it), and pinned `github-actions`.
 - **Required repo setting**: enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** so the update workflow can open PRs.
+- **Optional repo secret (`UPDATE_DEPS_TOKEN`)**: add a fine-grained PAT or GitHub App token with `contents: write`, `pull-requests: write`, and `workflows: write` so PRs created by `update-deps.yml` trigger `ci.yml` checks and automatically bump `dtolnay/rust-toolchain` SHAs in `.github/workflows/`.
 
 ## Local Development & Testing
 

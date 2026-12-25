@@ -6,7 +6,7 @@ use egress_guard::db::Database;
 use egress_guard::healthcheck::run_healthcheck;
 use egress_guard::proxy::serve_proxy;
 use egress_guard::ssrf::{ProxyPolicy, SystemDnsResolver};
-use egress_guard::{init_state_with_options, RuntimeOptions};
+use egress_guard::{RuntimeOptions, init_state_with_options};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;

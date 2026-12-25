@@ -1,8 +1,8 @@
 [package]
 name = "egress-guard"
 version = "0.1.1"
-edition = "2021"
-rust-version = "1.100.0"
+edition = "2024"
+rust-version = "1.100.1"
 description = "Lightweight, hardened HTTP/HTTPS forward egress proxy with embedded Web UI"
 license = "MIT"
 

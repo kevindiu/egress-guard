@@ -1,8 +1,6 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 
-ARG RUST_VERSION=1.100.0
-
-FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 
 ARG TARGETARCH
 
@@ -42,7 +40,7 @@ RUN touch src/main.rs src/lib.rs \
     && mkdir -p /out \
     && cp "target/${TARGET}/release/egress-guard" /out/egress-guard
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 COPY --from=builder /out/egress-guard /egress-guard
 

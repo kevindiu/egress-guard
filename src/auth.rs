@@ -1,9 +1,9 @@
 use crate::admin::AppState;
+use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::Json;
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::json;
@@ -139,10 +139,10 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     for part in cookie_header.split(';') {
         let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == name {
-                return Some(v.trim());
-            }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
         }
     }
     None

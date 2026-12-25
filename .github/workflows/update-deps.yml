@@ -17,6 +17,10 @@ on:
         description: "Run cargo update to refresh Cargo.lock"
         type: boolean
         default: true
+      update_toolchain_action:
+        description: "Check/update dtolnay/rust-toolchain commit SHA (auto-applies when UPDATE_DEPS_TOKEN is set)"
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -31,16 +35,62 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
       - name: Update Rust toolchain version
         id: rust_update
         env:
           DO_UPDATE_RUST: ${{ github.event_name == 'schedule' || inputs.update_rust }}
           EXPLICIT_RUST: ${{ inputs.rust_version }}
         run: |
+          set -euo pipefail
+
           CURRENT=$(grep -E '^channel\s*=' rust-toolchain.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
           TARGET="$CURRENT"
           UPDATED="false"
           NOTE=""
+
+          BUILDER_LINE=$(grep -E '^FROM --platform=\$BUILDPLATFORM rust:[^[:space:]]+ AS builder$' Dockerfile | head -n1 || true)
+          if [ -z "$BUILDER_LINE" ]; then
+            echo "Could not find builder FROM line matching rust:<ver>-<debian>@<digest> in Dockerfile" >&2
+            exit 1
+          fi
+
+          if [[ "$BUILDER_LINE" =~ rust:([0-9]+\.[0-9]+\.[0-9]+)-([a-z0-9]+)@(sha256:[0-9a-f]{64}) ]]; then
+            DOCKER_RUST="${BASH_REMATCH[1]}"
+            DEBIAN="${BASH_REMATCH[2]}"
+            CURRENT_DIGEST="${BASH_REMATCH[3]}"
+          else
+            echo "Could not parse Rust version, Debian codename, and digest from: $BUILDER_LINE" >&2
+            exit 1
+          fi
+
+          NEW_DIGEST="$CURRENT_DIGEST"
+
+          inspect_rust_digest() {
+            local tag="$1"
+            local output
+            if output=$(docker buildx imagetools inspect "rust:${tag}" 2>&1); then
+              local digest
+              digest=$(printf '%s\n' "$output" | awk '/^Digest:[[:space:]]+sha256:[0-9a-f]{64}$/{print $2; exit}')
+              if [ -z "$digest" ]; then
+                echo "Could not parse digest from imagetools inspect output for rust:${tag}" >&2
+                printf '%s\n' "$output" >&2
+                exit 1
+              fi
+              INSPECTED_DIGEST="$digest"
+              return 0
+            fi
+
+            if printf '%s\n' "$output" | grep -Eiq 'not found|manifest unknown'; then
+              return 2
+            fi
+
+            echo "Failed to inspect rust:${tag} (unexpected error):" >&2
+            printf '%s\n' "$output" >&2
+            exit 1
+          }
 
           if [ "$DO_UPDATE_RUST" = "true" ]; then
             if [ -n "$EXPLICIT_RUST" ]; then
@@ -59,20 +109,45 @@ jobs:
               fi
             fi
 
+            SKIP_NOTICE=""
             if [ "$CANDIDATE" != "$CURRENT" ]; then
-              if docker manifest inspect "rust:${CANDIDATE}-bookworm" >/dev/null 2>&1; then
-                sed -i -E "s|^channel = \"[^\"]+\"|channel = \"${CANDIDATE}\"|" rust-toolchain.toml
-                sed -i -E "s|^rust-version = \"[^\"]+\"|rust-version = \"${CANDIDATE}\"|" Cargo.toml
-                sed -i -E "s|^ARG RUST_VERSION=.*|ARG RUST_VERSION=${CANDIDATE}|" Dockerfile
+              set +e
+              inspect_rust_digest "${CANDIDATE}-${DEBIAN}"
+              rc=$?
+              set -e
+              if [ "$rc" -eq 0 ]; then
                 TARGET="$CANDIDATE"
-                UPDATED="true"
-                NOTE="Rust toolchain updated: \`${CURRENT}\` -> \`${CANDIDATE}\`"
-              else
-                NOTE="Skipped Rust \`${CANDIDATE}\` because \`rust:${CANDIDATE}-bookworm\` is not yet published on Docker Hub (kept \`${CURRENT}\`)."
-                echo "::notice::$NOTE"
+                NEW_DIGEST="$INSPECTED_DIGEST"
+              elif [ "$rc" -eq 2 ]; then
+                SKIP_NOTICE="Skipped Rust \`${CANDIDATE}\` because \`rust:${CANDIDATE}-${DEBIAN}\` is not yet published on Docker Hub (kept \`${CURRENT}\`)."
+                echo "::notice::$SKIP_NOTICE"
+                inspect_rust_digest "${CURRENT}-${DEBIAN}"
+                NEW_DIGEST="$INSPECTED_DIGEST"
               fi
             else
-              NOTE="Rust toolchain already at \`${CURRENT}\`."
+              inspect_rust_digest "${CURRENT}-${DEBIAN}"
+              NEW_DIGEST="$INSPECTED_DIGEST"
+            fi
+
+            if [ "$TARGET" != "$CURRENT" ] || [ "$NEW_DIGEST" != "$CURRENT_DIGEST" ] || [ "$DOCKER_RUST" != "$TARGET" ]; then
+              sed -i -E "s|^channel = \"[^\"]+\"|channel = \"${TARGET}\"|" rust-toolchain.toml
+              sed -i -E "s|^rust-version = \"[^\"]+\"|rust-version = \"${TARGET}\"|" Cargo.toml
+              sed -i -E "s|^FROM --platform=\\\$BUILDPLATFORM rust:[^[:space:]]+ AS builder\$|FROM --platform=\$BUILDPLATFORM rust:${TARGET}-${DEBIAN}@${NEW_DIGEST} AS builder|" Dockerfile
+              UPDATED="true"
+              if [ "$TARGET" != "$CURRENT" ] && [ "$NEW_DIGEST" != "$CURRENT_DIGEST" ]; then
+                NOTE="Rust toolchain updated: \`${CURRENT}\` -> \`${TARGET}\` (\`rust:${TARGET}-${DEBIAN}@${NEW_DIGEST:0:19}…\`)"
+              elif [ "$TARGET" != "$CURRENT" ]; then
+                NOTE="Rust toolchain updated: \`${CURRENT}\` -> \`${TARGET}\`"
+              else
+                NOTE="Rust builder image digest refreshed for \`rust:${TARGET}-${DEBIAN}\`: \`${CURRENT_DIGEST:0:19}…\` -> \`${NEW_DIGEST:0:19}…\`"
+              fi
+              if [ -n "$SKIP_NOTICE" ]; then
+                NOTE="${NOTE} (${SKIP_NOTICE})"
+              fi
+            elif [ -n "$SKIP_NOTICE" ]; then
+              NOTE="$SKIP_NOTICE"
+            else
+              NOTE="Rust toolchain already at \`${CURRENT}\` (\`rust:${CURRENT}-${DEBIAN}@${CURRENT_DIGEST:0:19}…\`)."
             fi
           else
             NOTE="Rust toolchain update skipped."
@@ -80,6 +155,43 @@ jobs:
 
           echo "version=${TARGET}" >> "$GITHUB_OUTPUT"
           echo "updated=${UPDATED}" >> "$GITHUB_OUTPUT"
+          echo "note=${NOTE}" >> "$GITHUB_OUTPUT"
+          echo "$NOTE"
+
+      - name: Check dtolnay/rust-toolchain action SHA
+        id: toolchain_action
+        if: ${{ github.event_name == 'schedule' || inputs.update_toolchain_action }}
+        env:
+          HAS_CUSTOM_TOKEN: ${{ secrets.UPDATE_DEPS_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+
+          LATEST_SHA=$(git ls-remote https://github.com/dtolnay/rust-toolchain.git refs/heads/master | awk '{print $1}')
+          if ! echo "$LATEST_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Could not resolve dtolnay/rust-toolchain refs/heads/master SHA: '$LATEST_SHA'" >&2
+            exit 1
+          fi
+
+          CURRENT_SHA=$(grep -oE 'dtolnay/rust-toolchain@[0-9a-f]{40}' .github/workflows/ci.yml | head -n1 | cut -d@ -f2)
+          if [ -z "$CURRENT_SHA" ]; then
+            echo "Could not find pinned dtolnay/rust-toolchain SHA in .github/workflows/ci.yml" >&2
+            exit 1
+          fi
+
+          if [ "$LATEST_SHA" != "$CURRENT_SHA" ]; then
+            if [ "$HAS_CUSTOM_TOKEN" = "true" ]; then
+              sed -i -E "s|dtolnay/rust-toolchain@[0-9a-f]{40}|dtolnay/rust-toolchain@${LATEST_SHA}|g" \
+                .github/workflows/ci.yml \
+                .github/workflows/update-deps.yml
+              NOTE="Updated dtolnay/rust-toolchain: \`${CURRENT_SHA:0:12}\` -> \`${LATEST_SHA:0:12}\`"
+            else
+              NOTE="dtolnay/rust-toolchain@master has a new commit \`${LATEST_SHA:0:12}\` (currently pinned to \`${CURRENT_SHA:0:12}\`); set \`secrets.UPDATE_DEPS_TOKEN\` to auto-update workflow files."
+              echo "::warning::dtolnay/rust-toolchain@master has a new commit ${LATEST_SHA} (currently pinned to ${CURRENT_SHA}); set secrets.UPDATE_DEPS_TOKEN to auto-update workflow files."
+            fi
+          else
+            NOTE="dtolnay/rust-toolchain already at latest \`master\` (\`${CURRENT_SHA:0:12}\`)."
+          fi
+
           echo "note=${NOTE}" >> "$GITHUB_OUTPUT"
           echo "$NOTE"
 
@@ -96,7 +208,19 @@ jobs:
         id: cargo_update
         if: ${{ github.event_name == 'schedule' || inputs.update_cargo_lock }}
         run: |
+          set -euo pipefail
           cargo update 2>&1 | tee /tmp/cargo-update.log
+
+          SUMMARY=$(grep -E '^[[:space:]]*(Updating|Adding|Removing|Downgrading|Locking)' /tmp/cargo-update.log | head -n 50 || true)
+          if [ -z "$SUMMARY" ]; then
+            SUMMARY="No Cargo.lock changes."
+          fi
+
+          {
+            echo "summary<<EOF"
+            printf '%s\n' "$SUMMARY"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Verify formatting, clippy, and tests
         run: |
@@ -115,10 +239,16 @@ jobs:
             echo "No updates needed."
           fi
 
+      - name: Verify Docker build (amd64)
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          docker buildx build --platform linux/amd64 --load -t egress-guard:update-check .
+
       - name: Create or update Pull Request
         if: steps.diff.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
         with:
+          token: ${{ secrets.UPDATE_DEPS_TOKEN || github.token }}
           branch: chore/update-deps
           delete-branch: true
           commit-message: "chore: update Rust toolchain and Cargo dependencies"
@@ -127,4 +257,14 @@ jobs:
             Automated update generated by `.github/workflows/update-deps.yml`.
 
             - ${{ steps.rust_update.outputs.note }}
-            - Verified with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked`.
+            - ${{ steps.toolchain_action.outputs.note || 'dtolnay/rust-toolchain check skipped.' }}
+            - Verified with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and `docker buildx build --platform linux/amd64`.
+
+            <details>
+            <summary>Cargo.lock changes</summary>
+
+            ```text
+            ${{ steps.cargo_update.outputs.summary || 'Cargo.lock update skipped.' }}
+            ```
+
+            </details>
