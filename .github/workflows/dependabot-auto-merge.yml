@@ -1,0 +1,93 @@
+name: Dependabot Auto-Merge
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: Auto-merge verified Dependabot PR
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Verify and squash-merge Dependabot PR
+        env:
+          GH_TOKEN: ${{ secrets.UPDATE_DEPS_TOKEN || github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/pulls" \
+            | jq -r --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              [
+                .[]
+                | select(
+                    .state == "open"
+                    and (.draft | not)
+                    and .user.login == "dependabot[bot]"
+                    and .base.ref == "main"
+                    and .head.sha == $sha
+                    and .head.repo.full_name == $repo
+                  )
+                | .number
+              ][0] // empty
+            ')
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No matching open Dependabot PR found for commit ${HEAD_SHA:0:12}."
+            exit 0
+          fi
+
+          COMMITS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/commits?per_page=100")
+
+          if ! printf '%s\n' "$COMMITS_JSON" | jq -e 'length > 0 and all(.author.login == "dependabot[bot]")' > /dev/null; then
+            echo "::notice::Skipping auto-merge for PR #${PR_NUMBER}: not all commits are authored by dependabot[bot]."
+            exit 0
+          fi
+
+          MESSAGES=$(printf '%s\n' "$COMMITS_JSON" | jq -r '.[].commit.message')
+
+          if ! printf '%s\n' "$MESSAGES" | grep -q '^updated-dependencies:'; then
+            echo "::notice::Skipping auto-merge for PR #${PR_NUMBER}: missing Dependabot metadata block."
+            exit 0
+          fi
+
+          if printf '%s\n' "$MESSAGES" | grep -Eiq 'update-type:[[:space:]]*version-update:semver-major'; then
+            echo "::notice::Skipping auto-merge for Dependabot PR #${PR_NUMBER}: contains a semver-major update."
+            exit 0
+          fi
+
+          for _ in 1 2 3 4 5; do
+            STATE=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.mergeable_state // "unknown"')
+            if [ "$STATE" != "unknown" ]; then
+              break
+            fi
+            sleep 3
+          done
+
+          if MERGE_ERR=$(gh pr merge "$PR_NUMBER" --squash --delete-branch --match-head-commit "$HEAD_SHA" 2>&1); then
+            echo "Squash-merged Dependabot PR #${PR_NUMBER} (${HEAD_SHA:0:12})."
+            exit 0
+          fi
+
+          echo "Direct squash merge did not succeed (${MERGE_ERR}); attempting to enable GitHub auto-merge."
+          if AUTO_ERR=$(gh pr merge "$PR_NUMBER" --auto --squash --delete-branch --match-head-commit "$HEAD_SHA" 2>&1); then
+            echo "Enabled GitHub auto-merge for Dependabot PR #${PR_NUMBER} (${HEAD_SHA:0:12})."
+            exit 0
+          fi
+
+          echo "::warning::Could not auto-merge Dependabot PR #${PR_NUMBER}. Check branch protection, 'Allow auto-merge', or UPDATE_DEPS_TOKEN permissions (workflows: write for .github/workflows/ updates). (direct: ${MERGE_ERR}; --auto: ${AUTO_ERR})"

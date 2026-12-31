@@ -2,7 +2,7 @@ name: Update Dependencies & Rust
 
 on:
   schedule:
-    - cron: "0 3 * * 1"
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       update_rust:
@@ -21,8 +21,16 @@ on:
         description: "Check/update dtolnay/rust-toolchain commit SHA (auto-applies when UPDATE_DEPS_TOKEN is set)"
         type: boolean
         default: true
+      auto_merge:
+        description: "Automatically squash-merge the PR after verification passes"
+        type: boolean
+        default: true
 
 permissions: {}
+
+concurrency:
+  group: update-deps
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -245,6 +253,7 @@ jobs:
           docker buildx build --platform linux/amd64 --load -t egress-guard:update-check .
 
       - name: Create or update Pull Request
+        id: cpr
         if: steps.diff.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8
         with:
@@ -268,3 +277,42 @@ jobs:
             ```
 
             </details>
+
+      - name: Auto-merge Pull Request
+        if: >-
+          steps.diff.outputs.changed == 'true' &&
+          (github.event_name == 'schedule' || inputs.auto_merge) &&
+          steps.cpr.outputs.pull-request-number != '' &&
+          steps.cpr.outputs.pull-request-operation != 'closed'
+        env:
+          GH_TOKEN: ${{ secrets.UPDATE_DEPS_TOKEN || github.token }}
+          HAS_CUSTOM_TOKEN: ${{ secrets.UPDATE_DEPS_TOKEN != '' }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: |
+          set -euo pipefail
+
+          for _ in 1 2 3 4 5; do
+            STATE=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.mergeable_state // "unknown"')
+            if [ "$STATE" != "unknown" ]; then
+              break
+            fi
+            sleep 3
+          done
+
+          HEAD_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')
+
+          if AUTO_ERR=$(gh pr merge "$PR_NUMBER" --auto --squash --delete-branch --match-head-commit "$HEAD_SHA" 2>&1); then
+            echo "Enabled GitHub auto-merge for PR #${PR_NUMBER} (${HEAD_SHA:0:12})."
+            if [ "$HAS_CUSTOM_TOKEN" != "true" ]; then
+              echo "::notice::Auto-merge enabled using GITHUB_TOKEN. If main requires CI status checks, configure secrets.UPDATE_DEPS_TOKEN so ci.yml runs on this PR."
+            fi
+            exit 0
+          fi
+
+          echo "gh pr merge --auto was not used (${AUTO_ERR}); attempting direct squash merge."
+          if MERGE_ERR=$(gh pr merge "$PR_NUMBER" --squash --delete-branch --match-head-commit "$HEAD_SHA" 2>&1); then
+            echo "Squash-merged PR #${PR_NUMBER} (${HEAD_SHA:0:12})."
+            exit 0
+          fi
+
+          echo "::warning::Could not auto-merge PR #${PR_NUMBER}. Enable 'Allow auto-merge' in repo settings or check branch protection / UPDATE_DEPS_TOKEN. (--auto: ${AUTO_ERR}; direct: ${MERGE_ERR})"

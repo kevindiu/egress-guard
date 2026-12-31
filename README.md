@@ -130,10 +130,13 @@ The legacy space-separated form (`.github.com rclone-manager`) remains supported
 
 ### Automated Updates
 
-- **Update workflow** (`.github/workflows/update-deps.yml`): runs weekly (Monday 03:00 UTC) or manually via `workflow_dispatch` to check for a new stable Rust release and builder image digest rebuilds (updating `rust-toolchain.toml`, `Cargo.toml`, and `Dockerfile` only after verifying `rust:<version>-trixie` exists on Docker Hub), check `dtolnay/rust-toolchain` commit SHA, run `cargo update`, verify `fmt`/`clippy`/`test` and `docker buildx build --platform linux/amd64`, and open a Pull Request with a summary of changed crates.
-- **Dependabot** (`.github/dependabot.yml`): runs weekly on Thursday 03:00 UTC (staggered from `update-deps.yml` to avoid `Cargo.lock` conflicts) for `cargo` (grouped minor/patch), `docker` (`distroless` digest updates; `rust` is ignored because `update-deps.yml` manages it), and pinned `github-actions`.
-- **Required repo setting**: enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** so the update workflow can open PRs.
-- **Optional repo secret (`UPDATE_DEPS_TOKEN`)**: add a fine-grained PAT or GitHub App token with `contents: write`, `pull-requests: write`, and `workflows: write` so PRs created by `update-deps.yml` trigger `ci.yml` checks and automatically bump `dtolnay/rust-toolchain` SHAs in `.github/workflows/`.
+- **Update workflow** (`.github/workflows/update-deps.yml`): runs **daily at 03:00 UTC** (or manually via `workflow_dispatch`) to check for a new stable Rust release and builder image digest rebuilds (updating `rust-toolchain.toml`, `Cargo.toml`, and `Dockerfile` only after verifying `rust:<version>-trixie` exists on Docker Hub), check `dtolnay/rust-toolchain` commit SHA, run `cargo update`, verify `fmt`/`clippy`/`test` and `docker buildx build --platform linux/amd64`, open a Pull Request with a summary of changed crates, and automatically squash-merge it (can be disabled on manual runs via `auto_merge: false`).
+- **Dependabot** (`.github/dependabot.yml`): runs **daily at 05:00 UTC** (staggered from `update-deps.yml` to avoid `Cargo.lock` conflicts) for `cargo` (grouped minor/patch), `docker` (`distroless` digest updates; `rust` is ignored because `update-deps.yml` manages it), and pinned `github-actions` (grouped minor/patch).
+- **Dependabot auto-merge** (`.github/workflows/dependabot-auto-merge.yml`): automatically squash-merges verified Dependabot `minor`/`patch`/digest PRs once `CI` passes, while leaving `semver-major` PRs open for manual review.
+- **Required repo settings**:
+  - Enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** so the update workflow can open PRs.
+  - If `main` uses branch protection / required checks, also enable **Settings → General → Pull Requests → Allow auto-merge**.
+- **Recommended repo secret (`UPDATE_DEPS_TOKEN`)**: add a fine-grained PAT or GitHub App token with `contents: write`, `pull-requests: write`, and `workflows: write` so `update-deps.yml` PRs trigger `ci.yml`, auto-merged PRs trigger `release.yml` to rebuild & push `:latest`, and Dependabot `.github/workflows/` updates can be auto-merged too.
 
 ## Local Development & Testing
 
