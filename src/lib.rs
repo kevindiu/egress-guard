@@ -15,6 +15,7 @@ use crate::db::{Database, TrafficLog};
 use crate::proxy::ProxyContext;
 use crate::source::SourceResolver;
 use crate::ssrf::{DnsResolver, ProxyPolicy};
+use ipnet::IpNet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
@@ -35,6 +36,7 @@ pub struct RuntimeOptions {
     pub metrics_public: bool,
     pub default_allow: bool,
     pub auto_record_domains: bool,
+    pub admin_allowed_cidrs: Vec<IpNet>,
 }
 
 impl Default for RuntimeOptions {
@@ -53,6 +55,7 @@ impl Default for RuntimeOptions {
             metrics_public: false,
             default_allow: false,
             auto_record_domains: false,
+            admin_allowed_cidrs: Vec::new(),
         }
     }
 }
@@ -125,6 +128,7 @@ pub async fn init_state_with_options(
         tunnel_idle_timeout: options.tunnel_idle_timeout,
         shutdown_drain_timeout: options.shutdown_drain_timeout,
         sse_keepalive: options.sse_keepalive,
+        admin_allowed_cidrs: options.admin_allowed_cidrs,
     };
 
     let proxy_ctx = ProxyContext {

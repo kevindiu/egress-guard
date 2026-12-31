@@ -1,13 +1,16 @@
+use ipnet::IpNet;
 use std::env;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub proxy_bind: String,
+    pub proxy_bind: IpAddr,
     pub proxy_port: u16,
-    pub admin_bind: String,
+    pub admin_bind: IpAddr,
     pub admin_port: u16,
+    pub admin_allowed_cidrs: Vec<IpNet>,
     pub db_path: PathBuf,
     pub app_password: Option<String>,
     pub session_secret: Option<String>,
@@ -36,10 +39,22 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
-        let proxy_bind = env_string("PROXY_BIND").unwrap_or_else(|| "0.0.0.0".to_string());
+        let proxy_bind_raw = env_string("PROXY_BIND").unwrap_or_else(|| "0.0.0.0".to_string());
+        let proxy_bind = parse_bind_addr("PROXY_BIND", &proxy_bind_raw)?;
         let proxy_port = env_parse("PROXY_PORT", 3128u16)?;
-        let admin_bind = env_string("ADMIN_BIND").unwrap_or_else(|| "0.0.0.0".to_string());
+        let (admin_bind_key, admin_bind_raw) = match env_string("ADMIN_BIND_ADDR") {
+            Some(v) => ("ADMIN_BIND_ADDR", v),
+            None => match env_string("ADMIN_BIND") {
+                Some(v) => ("ADMIN_BIND", v),
+                None => ("ADMIN_BIND_ADDR", "0.0.0.0".to_string()),
+            },
+        };
+        let admin_bind = parse_bind_addr(admin_bind_key, &admin_bind_raw)?;
         let admin_port = env_parse("ADMIN_PORT", 8087u16)?;
+        let admin_allowed_cidrs = match env_string("ADMIN_ALLOWED_CIDRS") {
+            None => Vec::new(),
+            Some(raw) => parse_allowed_cidrs("ADMIN_ALLOWED_CIDRS", &raw)?,
+        };
         let db_path = env_string("DB_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data/egress-guard.db"));
@@ -72,6 +87,7 @@ impl Config {
             proxy_port,
             admin_bind,
             admin_port,
+            admin_allowed_cidrs,
             db_path,
             app_password,
             session_secret,
@@ -200,6 +216,46 @@ fn parse_ports(key: &str, raw: &str) -> Result<Vec<u16>, String> {
     Ok(ports)
 }
 
+pub fn parse_bind_addr(key: &str, raw: &str) -> Result<IpAddr, String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    if trimmed.is_empty() {
+        return Err(format!("invalid bind address for {key} ({raw:?}): empty"));
+    }
+    trimmed
+        .parse::<IpAddr>()
+        .map_err(|e| format!("invalid bind address for {key} ({raw:?}): {e}"))
+}
+
+pub fn parse_allowed_cidrs(key: &str, raw: &str) -> Result<Vec<IpNet>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cidrs = Vec::new();
+    for item in raw.split(',') {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let net = t
+            .parse::<IpNet>()
+            .map_err(|e| format!("invalid CIDR in {key} ({t:?}): {e}"))?
+            .trunc();
+        if !cidrs.contains(&net) {
+            cidrs.push(net);
+        }
+    }
+    if cidrs.is_empty() {
+        return Err(format!(
+            "{key} must contain at least one valid CIDR when set"
+        ));
+    }
+    Ok(cidrs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +280,60 @@ mod tests {
 
         assert_eq!(optional_secs(0), None);
         assert_eq!(optional_secs(30), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn parses_bind_addr() {
+        assert_eq!(
+            parse_bind_addr("ADMIN_BIND_ADDR", "0.0.0.0").unwrap(),
+            "0.0.0.0".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_bind_addr("ADMIN_BIND_ADDR", " 172.30.0.2 ").unwrap(),
+            "172.30.0.2".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_bind_addr("ADMIN_BIND_ADDR", "::").unwrap(),
+            "::".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_bind_addr("ADMIN_BIND_ADDR", "[::1]").unwrap(),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+        assert!(parse_bind_addr("ADMIN_BIND_ADDR", "").is_err());
+        assert!(parse_bind_addr("ADMIN_BIND_ADDR", "not-an-ip").is_err());
+    }
+
+    #[test]
+    fn parses_allowed_cidrs_and_rejects_invalid_values() {
+        assert!(
+            parse_allowed_cidrs("ADMIN_ALLOWED_CIDRS", "")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_allowed_cidrs("ADMIN_ALLOWED_CIDRS", "   ")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            parse_allowed_cidrs("ADMIN_ALLOWED_CIDRS", "172.30.0.5/24").unwrap(),
+            vec!["172.30.0.0/24".parse::<IpNet>().unwrap()]
+        );
+        assert_eq!(
+            parse_allowed_cidrs(
+                "ADMIN_ALLOWED_CIDRS",
+                "172.30.0.0/24, fd00:1::1/64, 172.30.0.0/24"
+            )
+            .unwrap(),
+            vec![
+                "172.30.0.0/24".parse::<IpNet>().unwrap(),
+                "fd00:1::/64".parse::<IpNet>().unwrap(),
+            ]
+        );
+        assert!(parse_allowed_cidrs("ADMIN_ALLOWED_CIDRS", ",").is_err());
+        assert!(parse_allowed_cidrs("ADMIN_ALLOWED_CIDRS", "172.30.0.0/33").is_err());
+        assert!(parse_allowed_cidrs("ADMIN_ALLOWED_CIDRS", "172.30.0.1").is_err());
+        assert!(parse_allowed_cidrs("ADMIN_ALLOWED_CIDRS", "bad-cidr").is_err());
     }
 }

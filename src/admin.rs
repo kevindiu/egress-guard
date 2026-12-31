@@ -1,23 +1,25 @@
 use crate::allowlist::{
     AllowlistStore, RuleAction, format_plaintext_allowlist, normalize_and_validate_pattern,
-    normalize_scope, parse_plaintext_allowlist,
+    normalize_client, parse_plaintext_allowlist,
 };
 use crate::auth::{AuthConfig, auth_middleware};
 use crate::db::{Database, DbError, LogFilter, TrafficLog};
 use crate::source::{SourceResolver, parse_cidr_or_ip};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::middleware;
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use ipnet::IpNet;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -52,6 +54,7 @@ pub struct AppState {
     pub tunnel_idle_timeout: Option<Duration>,
     pub shutdown_drain_timeout: Duration,
     pub sse_keepalive: Duration,
+    pub admin_allowed_cidrs: Vec<IpNet>,
 }
 
 impl AppState {
@@ -65,6 +68,57 @@ impl AppState {
         let labels = self.db.list_source_labels().await?;
         self.sources.replace_overrides(labels);
         Ok(())
+    }
+}
+
+/// Returns `true` if `peer_ip` is permitted to access the Admin HTTP server.
+/// When `allowed_cidrs` is empty, all peer IPs are allowed.
+/// Loopback (`127.0.0.0/8`, `::1/128`) is always allowed so the built-in healthcheck works.
+pub fn is_admin_peer_allowed(peer_ip: IpAddr, allowed_cidrs: &[IpNet]) -> bool {
+    if allowed_cidrs.is_empty() {
+        return true;
+    }
+    let ip = crate::ssrf::normalize_ip(peer_ip);
+    if ip.is_loopback() {
+        return true;
+    }
+    allowed_cidrs.iter().any(|net| net.contains(&ip))
+}
+
+/// Middleware enforcing `ADMIN_ALLOWED_CIDRS` strictly against the direct TCP peer IP.
+/// Never reads `X-Forwarded-For`, `X-Real-IP`, or `Forwarded`.
+async fn admin_cidr_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if state.admin_allowed_cidrs.is_empty() {
+        return next.run(req).await;
+    }
+
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    let allowed = peer_ip
+        .map(|ip| is_admin_peer_allowed(ip, &state.admin_allowed_cidrs))
+        .unwrap_or(false);
+
+    if allowed {
+        return next.run(req).await;
+    }
+
+    tracing::warn!(
+        peer = ?peer_ip,
+        path = %req.uri().path(),
+        "rejected admin request from disallowed peer IP"
+    );
+
+    if req.uri().path().starts_with("/api/") {
+        (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response()
+    } else {
+        (StatusCode::FORBIDDEN, "forbidden\n").into_response()
     }
 }
 
@@ -120,7 +174,13 @@ pub fn build_router(state: AppState) -> Router {
         public = public.route("/metrics", get(api_metrics));
     }
 
-    public.merge(protected).with_state(state)
+    public
+        .merge(protected)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_cidr_middleware,
+        ))
+        .with_state(state)
 }
 
 pub async fn serve_admin(
@@ -133,11 +193,14 @@ pub async fn serve_admin(
     }
 
     let app = build_router(state);
-    let res = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown.changed().await;
-        })
-        .await;
+    let res = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = shutdown.changed().await;
+    })
+    .await;
 
     if let Err(e) = res {
         tracing::error!(error = %e, "admin server error");
@@ -572,7 +635,9 @@ async fn api_allowlist_list(State(state): State<AppState>) -> Response {
 struct CreateAllowlistRequest {
     pattern: String,
     #[serde(default)]
-    scope: String,
+    client: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
     #[serde(default)]
     action: String,
     #[serde(default)]
@@ -597,8 +662,13 @@ async fn api_allowlist_create(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
         }
     };
-    let scope = match normalize_scope(&payload.scope) {
-        Ok(s) => s,
+    let raw_client = payload
+        .client
+        .as_deref()
+        .or(payload.scope.as_deref())
+        .unwrap_or("*");
+    let client = match normalize_client(raw_client) {
+        Ok(c) => c,
         Err(msg) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
         }
@@ -615,7 +685,7 @@ async fn api_allowlist_create(
             .db
             .upsert_allowlist(
                 pattern,
-                scope,
+                client,
                 action,
                 payload.note.trim().to_string(),
                 payload.enabled,
@@ -626,7 +696,7 @@ async fn api_allowlist_create(
             .db
             .insert_rule(
                 pattern,
-                scope,
+                client,
                 action,
                 payload.note.trim().to_string(),
                 payload.enabled,
@@ -651,6 +721,7 @@ async fn api_allowlist_create(
 #[derive(Deserialize)]
 struct UpdateAllowlistRequest {
     pattern: Option<String>,
+    client: Option<String>,
     scope: Option<String>,
     action: Option<String>,
     note: Option<String>,
@@ -672,9 +743,9 @@ async fn api_allowlist_update(
         None => None,
     };
 
-    let scope = match payload.scope {
-        Some(raw) => match normalize_scope(&raw) {
-            Ok(s) => Some(s),
+    let client = match payload.client.or(payload.scope) {
+        Some(raw) => match normalize_client(&raw) {
+            Ok(c) => Some(c),
             Err(msg) => {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
             }
@@ -696,7 +767,7 @@ async fn api_allowlist_update(
 
     match state
         .db
-        .update_allowlist(id, pattern, scope, action, note, payload.enabled)
+        .update_allowlist(id, pattern, client, action, note, payload.enabled)
         .await
     {
         Ok(rule) => {
@@ -888,5 +959,58 @@ fn serve_asset(path: &str, content_type: &'static str) -> Response {
         )
             .into_response(),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_peer_cidr_check_allows_matching_and_loopback() {
+        let allowed_empty: Vec<IpNet> = vec![];
+        assert!(is_admin_peer_allowed(
+            "172.20.0.10".parse().unwrap(),
+            &allowed_empty
+        ));
+
+        let cidrs: Vec<IpNet> = vec![
+            "172.30.0.0/24".parse().unwrap(),
+            "fd00:abcd::/64".parse().unwrap(),
+        ];
+
+        // Loopback always allowed (IPv4, IPv4-mapped IPv6, IPv6)
+        assert!(is_admin_peer_allowed("127.0.0.1".parse().unwrap(), &cidrs));
+        assert!(is_admin_peer_allowed("127.0.1.5".parse().unwrap(), &cidrs));
+        assert!(is_admin_peer_allowed("::1".parse().unwrap(), &cidrs));
+        assert!(is_admin_peer_allowed(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            &cidrs
+        ));
+
+        // Matching CIDRs allowed (including IPv4-mapped IPv6)
+        assert!(is_admin_peer_allowed("172.30.0.5".parse().unwrap(), &cidrs));
+        assert!(is_admin_peer_allowed(
+            "::ffff:172.30.0.5".parse().unwrap(),
+            &cidrs
+        ));
+        assert!(is_admin_peer_allowed(
+            "fd00:abcd::42".parse().unwrap(),
+            &cidrs
+        ));
+
+        // Non-matching peers rejected
+        assert!(!is_admin_peer_allowed(
+            "172.20.0.10".parse().unwrap(),
+            &cidrs
+        ));
+        assert!(!is_admin_peer_allowed(
+            "::ffff:172.20.0.10".parse().unwrap(),
+            &cidrs
+        ));
+        assert!(!is_admin_peer_allowed(
+            "fd00:9999::1".parse().unwrap(),
+            &cidrs
+        ));
     }
 }

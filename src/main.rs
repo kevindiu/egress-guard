@@ -110,6 +110,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         header_timeout_secs = cfg.proxy_header_timeout.map(|d| d.as_secs()).unwrap_or(0),
         tunnel_idle_timeout_secs = cfg.proxy_tunnel_idle_timeout.map(|d| d.as_secs()).unwrap_or(0),
         shutdown_drain_secs = cfg.proxy_shutdown_drain.as_secs(),
+        admin_bind = %cfg.admin_bind,
+        admin_allowed_cidrs = ?cfg.admin_allowed_cidrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "effective proxy policy loaded"
     );
 
@@ -139,12 +141,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             metrics_public: cfg.metrics_public,
             default_allow,
             auto_record_domains,
+            admin_allowed_cidrs: cfg.admin_allowed_cidrs.clone(),
         },
     )
     .await?;
 
-    let proxy_addr: SocketAddr = format!("{}:{}", cfg.proxy_bind, cfg.proxy_port).parse()?;
-    let admin_addr: SocketAddr = format!("{}:{}", cfg.admin_bind, cfg.admin_port).parse()?;
+    let proxy_addr = SocketAddr::new(cfg.proxy_bind, cfg.proxy_port);
+    let admin_addr = SocketAddr::new(cfg.admin_bind, cfg.admin_port);
 
     let proxy_listener = TcpListener::bind(proxy_addr).await?;
     let admin_listener = TcpListener::bind(admin_addr).await?;

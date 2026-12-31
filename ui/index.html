@@ -125,8 +125,11 @@
           </select>
         </div>
         <div class="field">
-          <label for="rule-scope">Scope</label>
-          <input id="rule-scope" type="text" value="global" placeholder="global, hermes, or CIDR" />
+          <label for="rule-client">Client / Scope</label>
+          <input id="rule-client" type="text" list="client-suggestions" value="*" placeholder="* (Global), hermes, or CIDR" />
+          <datalist id="client-suggestions">
+            <option value="*">* (Global)</option>
+          </datalist>
         </div>
         <div class="field field-wide">
           <label for="rule-note">Note</label>
@@ -152,7 +155,7 @@
               <th>Enabled</th>
               <th>Action</th>
               <th>Pattern</th>
-              <th>Scope</th>
+              <th>Client / Scope</th>
               <th>Note</th>
               <th>Actions</th>
             </tr>
@@ -212,9 +215,9 @@
         <h2>Import Allowlist</h2>
         <button id="close-import-btn" class="btn btn-ghost btn-sm">Close</button>
       </div>
-      <p class="muted">One entry per line: <code>[!]domain [scope] [# note]</code>. Prefix with <code>!</code> for DENY rules. Leading dot (<code>.openai.com</code>) matches root and subdomains.</p>
+      <p class="muted">One entry per line: <code>[client[,client2]:][!]domain [# note]</code>. Prefix with <code>!</code> for DENY rules. Omit client prefix for global (<code>*</code>). Leading dot (<code>.openai.com</code>) matches root and subdomains.</p>
       <input id="import-file" type="file" accept=".txt,text/plain" />
-      <textarea id="import-text" rows="10" placeholder="api.telegram.org # Telegram bot&#10;.openai.com hermes # LLM API&#10;!.tracker.net # Block trackers"></textarea>
+      <textarea id="import-text" rows="10" placeholder="api.telegram.org # Global rule (*)&#10;rclone-manager:.amazonaws.com # Single client&#10;hermes,moneyeasy:.openai.com # Multi-client&#10;hermes:!.tracker.net # Scoped deny rule"></textarea>
       <div class="modal-footer">
         <button id="submit-import-btn" class="btn btn-primary">Import Entries</button>
       </div>
@@ -237,8 +240,8 @@
           <option value="ALLOW">ALLOW</option>
           <option value="DENY">DENY</option>
         </select>
-        <label for="edit-scope">Scope</label>
-        <input id="edit-scope" type="text" required />
+        <label for="edit-client">Client / Scope</label>
+        <input id="edit-client" type="text" list="client-suggestions" required placeholder="* (Global), hermes, or CIDR" />
         <label for="edit-note">Note</label>
         <input id="edit-note" type="text" />
         <div class="modal-footer">

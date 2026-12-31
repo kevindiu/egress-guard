@@ -954,3 +954,423 @@ async fn tunnel_idle_timeout_closes_inactive_connect_and_logs_bytes() {
     let _ = shutdown_tx.send(true);
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn admin_allowed_cidrs_enforces_peer_ip_and_ignores_xff() {
+    use axum::extract::ConnectInfo;
+
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    let auth = AuthConfig::new(Some("secret-pass"), Some("fixed-key"), false);
+    let policy = ProxyPolicy::strict(Duration::from_secs(2));
+    let resolver = Arc::new(MapResolver {
+        records: HashMap::new(),
+    });
+
+    let (app_state, _proxy_ctx) = egress_guard::init_state_with_options(
+        db,
+        auth,
+        policy,
+        resolver,
+        egress_guard::RuntimeOptions {
+            admin_allowed_cidrs: vec!["172.30.0.0/24".parse().unwrap()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    app_state
+        .proxy_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let app = build_router(app_state.clone());
+
+    let req_from = |uri: &str, method: &str, peer: &str, extra_headers: Vec<(&str, &str)>| {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in extra_headers {
+            builder = builder.header(k, v);
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        let addr: SocketAddr = peer.parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(addr));
+        req
+    };
+
+    // Matching CIDR peer IP allowed (public health/login return 200; protected API returns 401 before login)
+    assert_eq!(
+        app.clone()
+            .oneshot(req_from("/api/health", "GET", "172.30.0.5:43210", vec![]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(req_from("/login", "GET", "172.30.0.5:43210", vec![]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(req_from("/api/logs", "GET", "172.30.0.5:43210", vec![]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Loopback always allowed even though not in ADMIN_ALLOWED_CIDRS
+    assert_eq!(
+        app.clone()
+            .oneshot(req_from("/api/health", "GET", "127.0.0.1:43210", vec![]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(req_from("/api/health", "GET", "[::1]:43210", vec![]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // IPv4-mapped IPv6 matching CIDR allowed; non-matching rejected
+    assert_eq!(
+        app.clone()
+            .oneshot(req_from(
+                "/api/health",
+                "GET",
+                "[::ffff:172.30.0.5]:43210",
+                vec![]
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(req_from(
+                "/api/health",
+                "GET",
+                "[::ffff:172.20.0.10]:43210",
+                vec![]
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Non-matching peer IP rejected with 403 before health, login, auth, or API handlers run
+    for (method, path) in [
+        ("GET", "/api/health"),
+        ("GET", "/login"),
+        ("POST", "/api/auth/login"),
+        ("GET", "/api/logs"),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(req_from(path, method, "172.20.0.10:55555", vec![]))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for {method} {path}"
+        );
+    }
+
+    // Spoofed X-Forwarded-For / X-Real-IP headers MUST NOT bypass CIDR enforcement
+    let spoof_cases = [
+        vec![("x-forwarded-for", "172.30.0.5")],
+        vec![("x-forwarded-for", "127.0.0.1")],
+        vec![("x-forwarded-for", "172.30.0.5, 172.20.0.10")],
+        vec![("x-real-ip", "172.30.0.5")],
+    ];
+    for headers in spoof_cases {
+        assert_eq!(
+            app.clone()
+                .oneshot(req_from("/api/health", "GET", "172.20.0.10:55555", headers))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // Real TCP serve_admin listener populates ConnectInfo and allows loopback healthcheck
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(serve_admin(listener, app_state, shutdown_rx));
+
+    let resp = send_raw_http(
+        addr,
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "expected 200 from loopback healthcheck, got: {resp}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn per_client_allowlist_scoping_and_api() {
+    let upstream = start_mock_http_server().await;
+    let mut records = HashMap::new();
+    for host in [
+        "api.openai.com",
+        "api.anthropic.com",
+        "huggingface.co",
+        "global.example.com",
+        "iponly.example.com",
+    ] {
+        records.insert(host.to_string(), vec![upstream]);
+    }
+
+    let db = Database::open(Path::new(":memory:"), 1000).unwrap();
+    let auth = AuthConfig::new(None, Some("test-secret"), false);
+    let policy = ProxyPolicy::for_testing(vec![upstream.port()], vec![upstream.port()], false);
+    let resolver = Arc::new(MapResolver { records });
+
+    let (app_state, proxy_ctx) =
+        init_state(db.clone(), auth, policy, resolver, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let proxy_task = tokio::spawn(serve_proxy(proxy_listener, proxy_ctx, shutdown_rx));
+
+    let app = build_router(app_state);
+
+    // 1. Omitted `client` defaults to "*"
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/allowlist")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "pattern": "global.example.com" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(created["client"], "*");
+
+    // 2. Duplicate domain allowed across different clients; duplicate (client, pattern) returns 409
+    for client in ["hermes", "moneyeasy"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/allowlist")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "pattern": ".openai.com", "client": client }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    let dup_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/allowlist")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "pattern": ".openai.com", "client": "HERMES" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), StatusCode::CONFLICT);
+
+    // 3. Import multi-client + single-client + explicit IP rules
+    let import_text = "\
+hermes,moneyeasy:.anthropic.com # shared LLM
+immich-machine-learning:.huggingface.co # ML models
+rclone-manager:.amazonaws.com # backup remote
+127.0.0.1:iponly.example.com # explicit IP rule
+";
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/allowlist/import")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "text": import_text }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let summary: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(summary["inserted"], 5);
+    assert_eq!(summary["errors"].as_array().unwrap().len(), 0);
+
+    let proxy_get = |host: &str| {
+        let req = format!(
+            "GET http://{host}:{}/ HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
+            upstream.port(),
+            upstream.port()
+        );
+        async move { send_raw_http(proxy_addr, &req).await }
+    };
+
+    // 4. Label 127.0.0.1 as `hermes`
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sources")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "cidr": "127.0.0.1", "label": "hermes" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let hermes_src_id =
+        serde_json::from_slice::<Value>(&res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+    assert!(
+        proxy_get("api.openai.com")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        proxy_get("api.anthropic.com")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        proxy_get("global.example.com")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        proxy_get("huggingface.co")
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+
+    // 5. Switch 127.0.0.1 to `immich-machine-learning`
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/sources/{hermes_src_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sources")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "cidr": "127.0.0.1", "label": "immich-machine-learning" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let ml_src_id =
+        serde_json::from_slice::<Value>(&res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+    assert!(
+        proxy_get("huggingface.co")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        proxy_get("global.example.com")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        proxy_get("api.openai.com")
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+
+    // 6. Remove label -> fallback matches `*` and explicit IP rule, never named client rules
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/sources/{ml_src_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    assert!(
+        proxy_get("global.example.com")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        proxy_get("iponly.example.com")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        proxy_get("api.openai.com")
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    assert!(
+        proxy_get("huggingface.co")
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = proxy_task.await;
+}

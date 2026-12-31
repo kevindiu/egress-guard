@@ -60,7 +60,8 @@ impl PolicyOutcome {
 pub struct AllowlistRule {
     pub id: i64,
     pub pattern: String,
-    pub scope: String,
+    #[serde(alias = "scope")]
+    pub client: String,
     #[serde(default)]
     pub action: RuleAction,
     pub note: String,
@@ -72,22 +73,22 @@ pub struct AllowlistRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportEntry {
     pub pattern: String,
-    pub scope: String,
+    pub client: String,
     pub action: RuleAction,
     pub note: String,
 }
 
 #[derive(Debug, Clone)]
-enum CompiledScope {
+enum CompiledClient {
     Global,
     Cidr(IpNet),
-    AppName(String),
+    Name(String),
 }
 
 #[derive(Debug, Clone)]
 struct CompiledRule {
     pattern: String,
-    scope: CompiledScope,
+    client: CompiledClient,
     action: RuleAction,
 }
 
@@ -112,11 +113,11 @@ impl AllowlistStore {
             .filter(|r| r.enabled)
             .filter_map(|r| {
                 let pattern = normalize_and_validate_pattern(&r.pattern).ok()?;
-                let scope_str = normalize_scope(&r.scope).ok()?;
-                let scope = compile_scope(&scope_str);
+                let client_str = normalize_client(&r.client).ok()?;
+                let client = compile_client(&client_str);
                 Some(CompiledRule {
                     pattern,
-                    scope,
+                    client,
                     action: r.action,
                 })
             })
@@ -129,6 +130,10 @@ impl AllowlistStore {
 
     /// Evaluates whether `host` from (`source_ip` / `source_name`) is permitted.
     /// Precedence: explicit `DENY` rule > explicit `ALLOW` rule > `default_allow`.
+    ///
+    /// If `source_name` failed reverse-DNS resolution and fell back to a raw IP,
+    /// only global (`*`) rules or rules explicitly scoped to that IP/CIDR match —
+    /// named service rules never match an unresolved IP.
     pub fn evaluate(
         &self,
         host: &str,
@@ -140,7 +145,9 @@ impl AllowlistStore {
         if norm_host.is_empty() {
             return PolicyOutcome::DenyDefault;
         }
+        let source_ip = crate::ssrf::normalize_ip(source_ip);
         let norm_source_name = source_name.trim().to_ascii_lowercase();
+        let source_name_is_ip = norm_source_name.parse::<IpAddr>().is_ok();
 
         let guard = match self.inner.read() {
             Ok(g) => g,
@@ -152,14 +159,14 @@ impl AllowlistStore {
             if !pattern_matches_host(&rule.pattern, &norm_host) {
                 continue;
             }
-            let scope_matches = match &rule.scope {
-                CompiledScope::Global => true,
-                CompiledScope::Cidr(net) => net.contains(&source_ip),
-                CompiledScope::AppName(name) => {
-                    !norm_source_name.is_empty() && norm_source_name == *name
+            let client_matches = match &rule.client {
+                CompiledClient::Global => true,
+                CompiledClient::Cidr(net) => net.contains(&source_ip),
+                CompiledClient::Name(name) => {
+                    !norm_source_name.is_empty() && !source_name_is_ip && norm_source_name == *name
                 }
             };
-            if !scope_matches {
+            if !client_matches {
                 continue;
             }
             match rule.action {
@@ -190,17 +197,17 @@ impl AllowlistStore {
     }
 }
 
-fn compile_scope(scope: &str) -> CompiledScope {
-    if scope.eq_ignore_ascii_case("global") || scope.is_empty() {
-        return CompiledScope::Global;
+fn compile_client(client: &str) -> CompiledClient {
+    if client.is_empty() || client == "*" || client.eq_ignore_ascii_case("global") {
+        return CompiledClient::Global;
     }
-    if let Ok(net) = scope.parse::<IpNet>() {
-        return CompiledScope::Cidr(net);
+    if let Ok(net) = client.parse::<IpNet>() {
+        return CompiledClient::Cidr(net.trunc());
     }
-    if let Ok(ip) = scope.parse::<IpAddr>() {
-        return CompiledScope::Cidr(IpNet::from(ip));
+    if let Ok(ip) = client.parse::<IpAddr>() {
+        return CompiledClient::Cidr(IpNet::from(crate::ssrf::normalize_ip(ip)));
     }
-    CompiledScope::AppName(scope.to_ascii_lowercase())
+    CompiledClient::Name(client.to_ascii_lowercase())
 }
 
 pub fn normalize_host(raw: &str) -> String {
@@ -238,6 +245,9 @@ pub fn normalize_and_validate_pattern(raw: &str) -> Result<String, String> {
     if check.is_empty() {
         return Err(format!("invalid wildcard domain pattern: {raw:?}"));
     }
+    if !check.contains('.') && check.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("invalid domain pattern: {raw:?}"));
+    }
     for label in check.split('.') {
         if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
             return Err(format!("invalid domain label in pattern: {raw:?}"));
@@ -247,26 +257,46 @@ pub fn normalize_and_validate_pattern(raw: &str) -> Result<String, String> {
     Ok(p.to_string())
 }
 
-pub fn normalize_scope(raw: &str) -> Result<String, String> {
+pub fn normalize_client(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("global") {
-        return Ok("global".to_string());
+    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("global") {
+        return Ok("*".to_string());
     }
     if let Ok(net) = trimmed.parse::<IpNet>() {
         return Ok(net.trunc().to_string());
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(ip.to_string());
+        return Ok(crate::ssrf::normalize_ip(ip).to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.len() > 128
+    if lower == "."
+        || lower == ".."
+        || lower.len() > 128
         || !lower
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
     {
-        return Err(format!("invalid scope: {raw:?}"));
+        return Err(format!("invalid client scope: {raw:?}"));
     }
     Ok(lower)
+}
+
+fn parse_client_list(raw: &str) -> Result<Vec<String>, String> {
+    if raw.trim().is_empty() {
+        return Err("client scope cannot be empty".to_string());
+    }
+    let mut clients = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return Err(format!("empty client name in {raw:?}"));
+        }
+        let norm = normalize_client(trimmed)?;
+        if !clients.contains(&norm) {
+            clients.push(norm);
+        }
+    }
+    Ok(clients)
 }
 
 /// Exact pattern matches `host == pattern`.
@@ -281,12 +311,14 @@ pub fn pattern_matches_host(pattern: &str, host: &str) -> bool {
 
 /// Parses plain-text rule lines:
 /// - Blank lines and `#` comment lines are ignored.
-/// - Prefix a pattern with `!` to create a `DENY` rule (e.g. `!ads.example.com`).
+/// - Prefix a pattern (or rule) with `!` to create a `DENY` rule.
 /// - Supported forms:
-///   - `api.telegram.org`
-///   - `.openai.com # optional note`
-///   - `.openai.com hermes # scoped to hermes`
-///   - `!.tracker.net hermes # block for hermes`
+///   - `api.telegram.org` (global `*`)
+///   - `.openai.com # optional note` (global `*`)
+///   - `rclone-manager:.amazonaws.com` (single client)
+///   - `hermes,moneyeasy:.openai.com` (multi-client, expands into one rule per client)
+///   - `hermes:!.tracker.net` or `!hermes:.tracker.net` (scoped deny rule)
+///   - `.openai.com hermes # backwards-compatible space-separated client scope`
 pub fn parse_plaintext_allowlist(input: &str) -> (Vec<ImportEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut errors = Vec::new();
@@ -303,17 +335,63 @@ pub fn parse_plaintext_allowlist(input: &str) -> (Vec<ImportEntry>, Vec<String>)
         }
 
         let mut parts = content.split_whitespace();
-        let raw_token = parts.next().unwrap_or("");
-        let raw_scope = parts.next().unwrap_or("global");
+        let first = parts.next().unwrap_or("");
+        let second = parts.next();
         if parts.next().is_some() {
             errors.push(format!("line {line_no}: too many columns"));
             continue;
         }
 
-        let (action, raw_pattern) = if let Some(rest) = raw_token.strip_prefix('!') {
-            (RuleAction::Deny, rest)
+        let (clients, action, raw_pattern) = if first.contains(':') {
+            if second.is_some() {
+                errors.push(format!(
+                    "line {line_no}: cannot combine client:domain syntax with a second scope column"
+                ));
+                continue;
+            }
+            let (raw_clients_part, raw_pattern_part) = first.rsplit_once(':').unwrap();
+            let (clients_deny, clients_str) = match raw_clients_part.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, raw_clients_part),
+            };
+            let (pattern_deny, pattern_str) = match raw_pattern_part.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, raw_pattern_part),
+            };
+            if clients_deny && pattern_deny {
+                errors.push(format!("line {line_no}: duplicate '!' deny prefix"));
+                continue;
+            }
+            let clients = match parse_client_list(clients_str) {
+                Ok(c) => c,
+                Err(e) => {
+                    errors.push(format!("line {line_no}: {e}"));
+                    continue;
+                }
+            };
+            let action = if clients_deny || pattern_deny {
+                RuleAction::Deny
+            } else {
+                RuleAction::Allow
+            };
+            (clients, action, pattern_str)
         } else {
-            (RuleAction::Allow, raw_token)
+            let (action, raw_pattern) = if let Some(rest) = first.strip_prefix('!') {
+                (RuleAction::Deny, rest)
+            } else {
+                (RuleAction::Allow, first)
+            };
+            let clients = match second {
+                None => vec!["*".to_string()],
+                Some(raw_scope) => match parse_client_list(raw_scope) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errors.push(format!("line {line_no}: {e}"));
+                        continue;
+                    }
+                },
+            };
+            (clients, action, raw_pattern)
         };
 
         let pattern = match normalize_and_validate_pattern(raw_pattern) {
@@ -324,39 +402,35 @@ pub fn parse_plaintext_allowlist(input: &str) -> (Vec<ImportEntry>, Vec<String>)
             }
         };
 
-        let scope = match normalize_scope(raw_scope) {
-            Ok(s) => s,
-            Err(e) => {
-                errors.push(format!("line {line_no}: {e}"));
-                continue;
-            }
-        };
-
-        entries.push(ImportEntry {
-            pattern,
-            scope,
-            action,
-            note,
-        });
+        for client in clients {
+            entries.push(ImportEntry {
+                pattern: pattern.clone(),
+                client,
+                action,
+                note: note.clone(),
+            });
+        }
     }
 
     (entries, errors)
 }
 
 pub fn format_plaintext_allowlist(rules: &[AllowlistRule]) -> String {
-    let mut out = String::from("# egress-guard rules\n# format: [!]domain [scope] [# note]\n\n");
+    let mut out =
+        String::from("# egress-guard rules\n# format: [client[,client2]:][!]domain [# note]\n\n");
     for rule in rules {
         if !rule.enabled {
             out.push_str("# [disabled] ");
+        }
+        let client = rule.client.trim();
+        if !client.is_empty() && client != "*" && !client.eq_ignore_ascii_case("global") {
+            out.push_str(client);
+            out.push(':');
         }
         if rule.action == RuleAction::Deny {
             out.push('!');
         }
         out.push_str(&rule.pattern);
-        if rule.scope != "global" {
-            out.push(' ');
-            out.push_str(&rule.scope);
-        }
         if !rule.note.trim().is_empty() {
             out.push_str(" # ");
             out.push_str(rule.note.trim());
@@ -373,14 +447,14 @@ mod tests {
     fn rule(
         id: i64,
         pattern: &str,
-        scope: &str,
+        client: &str,
         action: RuleAction,
         enabled: bool,
     ) -> AllowlistRule {
         AllowlistRule {
             id,
             pattern: pattern.to_string(),
-            scope: scope.to_string(),
+            client: client.to_string(),
             action,
             note: String::new(),
             enabled,
@@ -408,20 +482,16 @@ mod tests {
     #[test]
     fn store_respects_enabled_normalization_and_scopes() {
         let store = AllowlistStore::new(vec![
-            rule(1, "API.Telegram.ORG.", "global", RuleAction::Allow, true),
+            rule(1, "API.Telegram.ORG.", "*", RuleAction::Allow, true),
             rule(2, ".openai.com", "hermes", RuleAction::Allow, true),
             rule(3, ".github.com", "172.20.0.0/24", RuleAction::Allow, true),
-            rule(
-                4,
-                "disabled.example.com",
-                "global",
-                RuleAction::Allow,
-                false,
-            ),
+            rule(4, "disabled.example.com", "*", RuleAction::Allow, false),
+            rule(5, ".huggingface.co", "172.21.0.42", RuleAction::Allow, true),
         ]);
 
         let ip_in: IpAddr = "172.20.0.10".parse().unwrap();
         let ip_out: IpAddr = "172.21.0.10".parse().unwrap();
+        let ip_explicit: IpAddr = "172.21.0.42".parse().unwrap();
 
         assert!(store.is_allowed("api.telegram.org", ip_out, "moneyeasy"));
         assert!(store.is_allowed("API.TELEGRAM.ORG.", ip_out, "moneyeasy"));
@@ -431,6 +501,13 @@ mod tests {
         assert!(store.is_allowed("api.openai.com", ip_out, "Hermes"));
         assert!(!store.is_allowed("api.openai.com", ip_out, "rclone-manager"));
 
+        // Unresolved client falling back to raw IP only matches `*` or explicit IP/CIDR rules
+        assert!(store.is_allowed("api.telegram.org", ip_out, "172.21.0.10"));
+        assert!(!store.is_allowed("api.openai.com", ip_out, "172.21.0.10"));
+        assert!(!store.is_allowed("api.openai.com", ip_out, ""));
+        assert!(store.is_allowed("cdn.huggingface.co", ip_explicit, "172.21.0.42"));
+        assert!(!store.is_allowed("cdn.huggingface.co", ip_out, "172.21.0.10"));
+
         assert!(store.is_allowed("api.github.com", ip_in, "unknown"));
         assert!(!store.is_allowed("api.github.com", ip_out, "unknown"));
 
@@ -439,10 +516,32 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_domain_across_clients_is_isolated() {
+        let store = AllowlistStore::new(vec![
+            rule(1, ".openai.com", "hermes", RuleAction::Allow, true),
+            rule(2, ".openai.com", "moneyeasy", RuleAction::Allow, true),
+            rule(
+                3,
+                ".huggingface.co",
+                "immich-machine-learning",
+                RuleAction::Allow,
+                true,
+            ),
+        ]);
+        let ip: IpAddr = "172.20.0.10".parse().unwrap();
+
+        assert!(store.is_allowed("api.openai.com", ip, "hermes"));
+        assert!(store.is_allowed("api.openai.com", ip, "moneyeasy"));
+        assert!(!store.is_allowed("api.openai.com", ip, "immich-machine-learning"));
+        assert!(store.is_allowed("huggingface.co", ip, "immich-machine-learning"));
+        assert!(!store.is_allowed("huggingface.co", ip, "hermes"));
+    }
+
+    #[test]
     fn deny_rules_override_allow_rules_and_default_allow() {
         let store = AllowlistStore::new(vec![
-            rule(1, ".example.com", "global", RuleAction::Allow, true),
-            rule(2, "ads.example.com", "global", RuleAction::Deny, true),
+            rule(1, ".example.com", "*", RuleAction::Allow, true),
+            rule(2, "ads.example.com", "*", RuleAction::Deny, true),
             rule(3, ".tracker.net", "hermes", RuleAction::Deny, true),
         ]);
         let ip: IpAddr = "172.20.0.10".parse().unwrap();
@@ -479,6 +578,7 @@ mod tests {
             "",
             ".",
             "..",
+            "443",
             "*.openai.com",
             "https://a.com",
             "a.com:443",
@@ -493,32 +593,60 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_import_export_roundtrip() {
+    fn plaintext_import_export_supports_global_single_and_multi_client() {
         let input = r#"
 # seed file
 api.telegram.org # bot API
 
-.openai.com hermes # LLM calls
-!.tracker.net # block trackers
+rclone-manager:.amazonaws.com # cloud backups
+hermes,moneyeasy:.openai.com # shared LLM
+immich-machine-learning:.huggingface.co
+hermes:!.tracker.net # deny for hermes
+!moneyeasy:.ads.example.com
+.legacy.example.com hermes # legacy space syntax
+a.com:443
+:.openai.com
+hermes,:.openai.com
 *.invalid.com
 "#;
         let (entries, errors) = parse_plaintext_allowlist(input);
-        assert_eq!(errors.len(), 1);
-        assert_eq!(entries.len(), 3);
+        assert_eq!(errors.len(), 4, "errors: {errors:?}");
+        assert_eq!(entries.len(), 8);
+
+        assert_eq!(entries[0].client, "*");
         assert_eq!(entries[0].pattern, "api.telegram.org");
         assert_eq!(entries[0].action, RuleAction::Allow);
-        assert_eq!(entries[0].scope, "global");
         assert_eq!(entries[0].note, "bot API");
-        assert_eq!(entries[1].pattern, ".openai.com");
-        assert_eq!(entries[1].scope, "hermes");
-        assert_eq!(entries[2].pattern, ".tracker.net");
-        assert_eq!(entries[2].action, RuleAction::Deny);
+
+        assert_eq!(entries[1].client, "rclone-manager");
+        assert_eq!(entries[1].pattern, ".amazonaws.com");
+        assert_eq!(entries[1].note, "cloud backups");
+
+        assert_eq!(entries[2].client, "hermes");
+        assert_eq!(entries[2].pattern, ".openai.com");
+        assert_eq!(entries[3].client, "moneyeasy");
+        assert_eq!(entries[3].pattern, ".openai.com");
+
+        assert_eq!(entries[4].client, "immich-machine-learning");
+        assert_eq!(entries[4].pattern, ".huggingface.co");
+
+        assert_eq!(entries[5].client, "hermes");
+        assert_eq!(entries[5].pattern, ".tracker.net");
+        assert_eq!(entries[5].action, RuleAction::Deny);
+
+        assert_eq!(entries[6].client, "moneyeasy");
+        assert_eq!(entries[6].pattern, ".ads.example.com");
+        assert_eq!(entries[6].action, RuleAction::Deny);
+
+        assert_eq!(entries[7].client, "hermes");
+        assert_eq!(entries[7].pattern, ".legacy.example.com");
+        assert_eq!(entries[7].action, RuleAction::Allow);
 
         let rules = vec![
             AllowlistRule {
                 id: 1,
                 pattern: "api.telegram.org".to_string(),
-                scope: "global".to_string(),
+                client: "*".to_string(),
                 action: RuleAction::Allow,
                 note: "bot API".to_string(),
                 enabled: true,
@@ -528,7 +656,7 @@ api.telegram.org # bot API
             AllowlistRule {
                 id: 2,
                 pattern: ".tracker.net".to_string(),
-                scope: "hermes".to_string(),
+                client: "hermes".to_string(),
                 action: RuleAction::Deny,
                 note: "block".to_string(),
                 enabled: false,
@@ -538,6 +666,6 @@ api.telegram.org # bot API
         ];
         let exported = format_plaintext_allowlist(&rules);
         assert!(exported.contains("api.telegram.org # bot API"));
-        assert!(exported.contains("# [disabled] !.tracker.net hermes # block"));
+        assert!(exported.contains("# [disabled] hermes:!.tracker.net # block"));
     }
 }

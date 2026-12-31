@@ -7,7 +7,8 @@ Written in Rust and packaged as a minimal static multi-arch image (`ghcr.io/kevi
 ## Features
 
 - **Deny-by-default forward proxy** (`:3128`) supporting HTTP and HTTPS `CONNECT` tunneling with hot-reloaded allowlist rules (zero restarts).
-- **Exact & wildcard matching**: `api.telegram.org` (exact) and `.openai.com` (matches both `openai.com` and `*.openai.com`), scoped globally or per source app name / IP / CIDR.
+- **Exact & wildcard matching**: `api.telegram.org` (exact) and `.openai.com` (matches both `openai.com` and `*.openai.com`), scoped globally (`*`) or per service/client name / IP / CIDR.
+- **Network-restricted Admin UI**: bind to a dedicated interface with `ADMIN_BIND_ADDR` and restrict direct TCP peer IPs with `ADMIN_ALLOWED_CIDRS` (always allows loopback for healthchecks, never trusts `X-Forwarded-For`).
 - **Strict SSRF & DNS-rebinding protection**: resolves hostnames before dialing, validates **every** resolved IP (unwrapping IPv4-mapped IPv6 and checking NAT64), and dials the validated `SocketAddr` directly. Always blocks loopback, RFC1918, link-local, CGNAT/Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), ULA, unspecified, and multicast ranges — even if a domain is allowlisted.
 - **Port restrictions**: HTTP restricted to `80`/`443`; `CONNECT` restricted to `443`.
 - **Header hygiene**: strips `Proxy-Authorization`, `Proxy-Connection`, and hop-by-hop headers; never adds `X-Forwarded-For` or `Via`.
@@ -33,6 +34,8 @@ services:
     mem_limit: 128m
     environment:
       APP_PASSWORD: "${EGRESS_GUARD_PASSWORD}"
+      # ADMIN_BIND_ADDR: "0.0.0.0"                       # optional; bind admin UI to a specific IP
+      # ADMIN_ALLOWED_CIDRS: "172.30.0.0/24"             # optional; restrict :8087 by direct TCP peer CIDR
       # SESSION_SECRET: "${EGRESS_GUARD_SESSION_SECRET}" # optional; random if unset
       # COOKIE_SECURE: "true"                            # enable behind HTTPS reverse proxy
       ALLOWLIST_SEED_FILE: /config/allowlist-seed.txt
@@ -64,14 +67,19 @@ networks:
 
 ### Seed File Format (`ALLOWLIST_SEED_FILE`)
 
-Seeded only on first startup when the SQLite allowlist table is empty:
+Seeded only on first startup when the SQLite allowlist table is empty. Global lines without a prefix default to `client = '*'`. Prefix a domain with `client:` (or comma-separated `client1,client2:`) to scope rules per service/client, and use `!` for explicit `DENY` rules:
 
 ```text
 # comments and blank lines are ignored
-api.telegram.org
-.openai.com # optional note
-.github.com rclone-manager # scoped to container name
+api.telegram.org                          # global (*)
+.openai.com                               # global (*), optional note
+rclone-manager:.amazonaws.com             # scoped to single client
+hermes,moneyeasy:.openai.com              # expands into one rule per client
+immich-machine-learning:.huggingface.co   # ML model downloads only
+hermes:!.tracker.net                      # scoped DENY rule
 ```
+
+The legacy space-separated form (`.github.com rclone-manager`) remains supported for backwards compatibility.
 
 ## Environment Variables
 
@@ -79,8 +87,9 @@ api.telegram.org
 | --- | --- | --- |
 | `PROXY_BIND` | `0.0.0.0` | Bind address for forward proxy |
 | `PROXY_PORT` | `3128` | Listen port for forward proxy |
-| `ADMIN_BIND` | `0.0.0.0` | Bind address for Admin Web UI & API |
+| `ADMIN_BIND_ADDR` | `0.0.0.0` | Bind address for Admin Web UI & API (`ADMIN_BIND` accepted as legacy alias) |
 | `ADMIN_PORT` | `8087` | Listen port for Admin Web UI & API |
+| `ADMIN_ALLOWED_CIDRS` | *(unset)* | Optional comma-separated IPv4/IPv6 CIDRs allowed to reach Admin UI/API (checked against direct TCP peer IP; never trusts `X-Forwarded-For`; loopback `127.0.0.1/8`, `::1/128` always allowed) |
 | `DB_PATH` | `/data/egress-guard.db` | SQLite database file path |
 | `APP_PASSWORD` | *(unset)* | Password protecting UI/API (logs loud warning if unset) |
 | `SESSION_SECRET` | *(random)* | Secret for HMAC-SHA256 session cookies (ephemeral if unset) |

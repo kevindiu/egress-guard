@@ -146,7 +146,7 @@ impl Database {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let conn = if path == Path::new(":memory:") {
+        let mut conn = if path == Path::new(":memory:") {
             Connection::open_in_memory()?
         } else {
             Connection::open(path)?
@@ -164,13 +164,13 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS allowlist_rules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 pattern TEXT NOT NULL,
-                scope TEXT NOT NULL DEFAULT 'global',
+                client TEXT NOT NULL DEFAULT '*',
                 action TEXT NOT NULL DEFAULT 'ALLOW',
                 note TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                UNIQUE(pattern, scope)
+                UNIQUE(client, pattern)
             );
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -207,20 +207,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_traffic_logs_host ON traffic_logs(target_host);",
         )?;
 
-        // Backward-compatible migration for existing DBs created without `action`.
-        let has_action: bool = {
-            let mut stmt = conn.prepare("PRAGMA table_info(allowlist_rules)")?;
-            let cols = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?;
-            cols.iter().any(|c| c == "action")
-        };
-        if !has_action {
-            conn.execute(
-                "ALTER TABLE allowlist_rules ADD COLUMN action TEXT NOT NULL DEFAULT 'ALLOW'",
-                [],
-            )?;
-        }
+        migrate_allowlist_rules(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(Some(conn))),
@@ -265,9 +252,9 @@ impl Database {
     pub async fn list_allowlist(&self) -> Result<Vec<AllowlistRule>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
+                "SELECT id, pattern, client, action, note, enabled, created_at, updated_at
                  FROM allowlist_rules
-                 ORDER BY pattern ASC, scope ASC",
+                 ORDER BY pattern ASC, client ASC",
             )?;
             let rows = stmt
                 .query_map([], row_to_allowlist_rule)?
@@ -280,32 +267,33 @@ impl Database {
     pub async fn insert_allowlist(
         &self,
         pattern: String,
-        scope: String,
+        client: String,
         note: String,
         enabled: bool,
     ) -> Result<AllowlistRule, DbError> {
-        self.insert_rule(pattern, scope, RuleAction::Allow, note, enabled)
+        self.insert_rule(pattern, client, RuleAction::Allow, note, enabled)
             .await
     }
 
     pub async fn insert_rule(
         &self,
         pattern: String,
-        scope: String,
+        client: String,
         action: RuleAction,
         note: String,
         enabled: bool,
     ) -> Result<AllowlistRule, DbError> {
+        let client = canonical_client(&client);
         self.with_conn(move |conn| {
             let now = Utc::now().to_rfc3339();
             conn.execute(
-                "INSERT INTO allowlist_rules (pattern, scope, action, note, enabled, created_at, updated_at)
+                "INSERT INTO allowlist_rules (pattern, client, action, note, enabled, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![pattern, scope, action.as_str(), note, enabled as i64, now, now],
+                params![pattern, client, action.as_str(), note, enabled as i64, now, now],
             )?;
             let id = conn.last_insert_rowid();
             let rule = conn.query_row(
-                "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
+                "SELECT id, pattern, client, action, note, enabled, created_at, updated_at
                  FROM allowlist_rules WHERE id = ?1",
                 params![id],
                 row_to_allowlist_rule,
@@ -318,27 +306,28 @@ impl Database {
     pub async fn upsert_allowlist(
         &self,
         pattern: String,
-        scope: String,
+        client: String,
         action: RuleAction,
         note: String,
         enabled: bool,
     ) -> Result<AllowlistRule, DbError> {
+        let client = canonical_client(&client);
         self.with_conn(move |conn| {
             let now = Utc::now().to_rfc3339();
             conn.execute(
-                "INSERT INTO allowlist_rules (pattern, scope, action, note, enabled, created_at, updated_at)
+                "INSERT INTO allowlist_rules (pattern, client, action, note, enabled, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(pattern, scope) DO UPDATE SET
+                 ON CONFLICT(client, pattern) DO UPDATE SET
                    action = excluded.action,
                    note = CASE WHEN excluded.note != '' THEN excluded.note ELSE allowlist_rules.note END,
                    enabled = excluded.enabled,
                    updated_at = excluded.updated_at",
-                params![pattern, scope, action.as_str(), note, enabled as i64, now, now],
+                params![pattern, client, action.as_str(), note, enabled as i64, now, now],
             )?;
             let rule = conn.query_row(
-                "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
-                 FROM allowlist_rules WHERE pattern = ?1 AND scope = ?2",
-                params![pattern, scope],
+                "SELECT id, pattern, client, action, note, enabled, created_at, updated_at
+                 FROM allowlist_rules WHERE client = ?1 AND pattern = ?2",
+                params![client, pattern],
                 row_to_allowlist_rule,
             )?;
             Ok(rule)
@@ -355,8 +344,8 @@ impl Database {
             let now = Utc::now().to_rfc3339();
             let changed = conn.execute(
                 "INSERT OR IGNORE INTO allowlist_rules
-                 (pattern, scope, action, note, enabled, created_at, updated_at)
-                 VALUES (?1, 'global', 'ALLOW', ?2, 1, ?3, ?4)",
+                 (pattern, client, action, note, enabled, created_at, updated_at)
+                 VALUES (?1, '*', 'ALLOW', ?2, 1, ?3, ?4)",
                 params![pattern, note, now, now],
             )?;
             Ok(changed > 0)
@@ -368,15 +357,16 @@ impl Database {
         &self,
         id: i64,
         pattern: Option<String>,
-        scope: Option<String>,
+        client: Option<String>,
         action: Option<RuleAction>,
         note: Option<String>,
         enabled: Option<bool>,
     ) -> Result<AllowlistRule, DbError> {
+        let client = client.map(|c| canonical_client(&c));
         self.with_conn(move |conn| {
             let existing: AllowlistRule = conn
                 .query_row(
-                    "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
+                    "SELECT id, pattern, client, action, note, enabled, created_at, updated_at
                      FROM allowlist_rules WHERE id = ?1",
                     params![id],
                     row_to_allowlist_rule,
@@ -385,7 +375,7 @@ impl Database {
                 .ok_or(DbError::NotFound)?;
 
             let new_pattern = pattern.unwrap_or(existing.pattern);
-            let new_scope = scope.unwrap_or(existing.scope);
+            let new_client = client.unwrap_or(existing.client);
             let new_action = action.unwrap_or(existing.action);
             let new_note = note.unwrap_or(existing.note);
             let new_enabled = enabled.unwrap_or(existing.enabled);
@@ -393,11 +383,11 @@ impl Database {
 
             conn.execute(
                 "UPDATE allowlist_rules
-                 SET pattern = ?1, scope = ?2, action = ?3, note = ?4, enabled = ?5, updated_at = ?6
+                 SET pattern = ?1, client = ?2, action = ?3, note = ?4, enabled = ?5, updated_at = ?6
                  WHERE id = ?7",
                 params![
                     new_pattern,
-                    new_scope,
+                    new_client,
                     new_action.as_str(),
                     new_note,
                     new_enabled as i64,
@@ -407,7 +397,7 @@ impl Database {
             )?;
 
             let updated = conn.query_row(
-                "SELECT id, pattern, scope, action, note, enabled, created_at, updated_at
+                "SELECT id, pattern, client, action, note, enabled, created_at, updated_at
                  FROM allowlist_rules WHERE id = ?1",
                 params![id],
                 row_to_allowlist_rule,
@@ -465,13 +455,14 @@ impl Database {
             let mut skipped = 0usize;
 
             for entry in entries {
+                let client = canonical_client(&entry.client);
                 let changed = tx.execute(
                     "INSERT OR IGNORE INTO allowlist_rules
-                     (pattern, scope, action, note, enabled, created_at, updated_at)
+                     (pattern, client, action, note, enabled, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
                     params![
                         entry.pattern,
-                        entry.scope,
+                        client,
                         entry.action.as_str(),
                         entry.note,
                         now,
@@ -502,13 +493,14 @@ impl Database {
             let now = Utc::now().to_rfc3339();
             let mut inserted = 0usize;
             for entry in entries {
+                let client = canonical_client(&entry.client);
                 let changed = tx.execute(
                     "INSERT OR IGNORE INTO allowlist_rules
-                     (pattern, scope, action, note, enabled, created_at, updated_at)
+                     (pattern, client, action, note, enabled, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
                     params![
                         entry.pattern,
-                        entry.scope,
+                        client,
                         entry.action.as_str(),
                         entry.note,
                         now,
@@ -941,6 +933,117 @@ impl Database {
     }
 }
 
+fn canonical_client(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("global") {
+        "*".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Idempotent SQLite migration for `allowlist_rules`:
+/// - Legacy DBs without `client` or `scope` (and `UNIQUE(pattern)`) migrate existing rows to `client = '*'`.
+/// - Legacy v0.1.x DBs with `scope` migrate `'global'` -> `'*'` and preserve service/CIDR scopes.
+/// - Ensures `action` column exists and uniqueness constraint is `UNIQUE(client, pattern)`.
+fn migrate_allowlist_rules(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    let cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(allowlist_rules)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let has_col = |name: &str| cols.iter().any(|c| c == name);
+    let has_client = has_col("client");
+    let has_scope = has_col("scope");
+    let has_action = has_col("action");
+    let has_note = has_col("note");
+    let has_enabled = has_col("enabled");
+    let has_created_at = has_col("created_at");
+    let has_updated_at = has_col("updated_at");
+
+    let mut has_client_pattern_unique = false;
+    let mut has_pattern_only_unique = false;
+    {
+        let mut idx_stmt = conn.prepare("PRAGMA index_list(allowlist_rules)")?;
+        let indexes = idx_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (idx_name, is_unique) in indexes {
+            if is_unique == 0 {
+                continue;
+            }
+            let escaped = idx_name.replace('"', "\"\"");
+            let mut info_stmt = conn.prepare(&format!("PRAGMA index_info(\"{escaped}\")"))?;
+            let idx_cols = info_stmt
+                .query_map([], |row| row.get::<_, String>(2))?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            if idx_cols.len() == 1 && idx_cols[0] == "pattern" {
+                has_pattern_only_unique = true;
+            }
+            if idx_cols.len() == 2
+                && idx_cols.iter().any(|c| c == "client")
+                && idx_cols.iter().any(|c| c == "pattern")
+            {
+                has_client_pattern_unique = true;
+            }
+        }
+    }
+
+    if !has_client || has_scope || !has_client_pattern_unique || has_pattern_only_unique {
+        let client_expr = if has_client {
+            "CASE WHEN TRIM(client) = '' OR LOWER(TRIM(client)) = 'global' THEN '*' ELSE LOWER(TRIM(client)) END"
+        } else if has_scope {
+            "CASE WHEN TRIM(scope) = '' OR LOWER(TRIM(scope)) = 'global' THEN '*' ELSE LOWER(TRIM(scope)) END"
+        } else {
+            "'*'"
+        };
+        let action_expr = if has_action { "action" } else { "'ALLOW'" };
+        let note_expr = if has_note { "note" } else { "''" };
+        let enabled_expr = if has_enabled { "enabled" } else { "1" };
+        let created_expr = if has_created_at { "created_at" } else { "''" };
+        let updated_expr = if has_updated_at { "updated_at" } else { "''" };
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE allowlist_rules_migrated (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pattern TEXT NOT NULL,
+                client TEXT NOT NULL DEFAULT '*',
+                action TEXT NOT NULL DEFAULT 'ALLOW',
+                note TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(client, pattern)
+            );",
+        )?;
+        let copy_sql = format!(
+            "INSERT OR IGNORE INTO allowlist_rules_migrated
+             (id, pattern, client, action, note, enabled, created_at, updated_at)
+             SELECT id, pattern, {client_expr}, {action_expr}, {note_expr}, {enabled_expr}, {created_expr}, {updated_expr}
+             FROM allowlist_rules"
+        );
+        tx.execute_batch(&copy_sql)?;
+        tx.execute_batch(
+            "DROP TABLE allowlist_rules;
+             ALTER TABLE allowlist_rules_migrated RENAME TO allowlist_rules;",
+        )?;
+        tx.commit()?;
+    } else if !has_action {
+        conn.execute(
+            "ALTER TABLE allowlist_rules ADD COLUMN action TEXT NOT NULL DEFAULT 'ALLOW'",
+            [],
+        )?;
+    }
+
+    Ok(())
+}
+
 fn prune_logs_sync(conn: &mut Connection, max_rows: usize) -> Result<usize, rusqlite::Error> {
     if max_rows == 0 {
         return Ok(0);
@@ -962,7 +1065,7 @@ fn row_to_allowlist_rule(row: &rusqlite::Row<'_>) -> Result<AllowlistRule, rusql
     Ok(AllowlistRule {
         id: row.get(0)?,
         pattern: row.get(1)?,
-        scope: row.get(2)?,
+        client: row.get(2)?,
         action,
         note: row.get(4)?,
         enabled: enabled != 0,
@@ -1050,13 +1153,79 @@ mod tests {
         let db = Database::open(Path::new(":memory:"), 100).unwrap();
         let seed = vec![ImportEntry {
             pattern: "api.telegram.org".to_string(),
-            scope: "global".to_string(),
+            client: "*".to_string(),
             action: RuleAction::Allow,
             note: "seeded".to_string(),
         }];
         assert_eq!(db.seed_if_empty(seed.clone()).await.unwrap(), 1);
         assert_eq!(db.seed_if_empty(seed).await.unwrap(), 0);
         assert_eq!(db.list_allowlist().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn migrates_pre_client_db_without_client_or_scope_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pre_client.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE allowlist_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pattern TEXT NOT NULL UNIQUE,
+                    note TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO allowlist_rules (pattern, note, enabled, created_at, updated_at)
+                VALUES ('.openai.com', 'existing', 1, 't1', 't1');",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path, 100).unwrap();
+        assert_eq!(db.journal_mode().await.unwrap().to_lowercase(), "delete");
+        let rules = db.list_allowlist().await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, ".openai.com");
+        assert_eq!(rules[0].client, "*");
+        assert_eq!(rules[0].action, RuleAction::Allow);
+        assert_eq!(rules[0].note, "existing");
+
+        // Duplicate domain across different clients must now succeed
+        db.insert_allowlist(
+            ".openai.com".to_string(),
+            "hermes".to_string(),
+            "h".to_string(),
+            true,
+        )
+        .await
+        .unwrap();
+        db.insert_allowlist(
+            ".openai.com".to_string(),
+            "moneyeasy".to_string(),
+            "m".to_string(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Duplicate (client, pattern) must still fail with Conflict
+        let dup = db
+            .insert_allowlist(
+                ".openai.com".to_string(),
+                "hermes".to_string(),
+                "dup".to_string(),
+                true,
+            )
+            .await;
+        assert!(matches!(dup, Err(DbError::Conflict(_))));
+        db.close().await.unwrap();
+
+        // Re-opening must be idempotent and preserve all 3 rows
+        let db2 = Database::open(&db_path, 100).unwrap();
+        assert_eq!(db2.list_allowlist().await.unwrap().len(), 3);
+        db2.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -1077,20 +1246,30 @@ mod tests {
                     UNIQUE(pattern, scope)
                 );
                 INSERT INTO allowlist_rules (pattern, scope, note, enabled, created_at, updated_at)
-                VALUES ('old.example.com', 'global', 'legacy', 1, 't', 't');",
+                VALUES ('old.example.com', 'global', 'legacy', 1, 't', 't');
+                INSERT INTO allowlist_rules (pattern, scope, note, enabled, created_at, updated_at)
+                VALUES ('.hf.co', 'Immich-ML', 'ml', 1, 't', 't');",
             )
             .unwrap();
         }
 
         let db = Database::open(&db_path, 100).unwrap();
         let rules = db.list_allowlist().await.unwrap();
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].action, RuleAction::Allow);
+        assert_eq!(rules.len(), 2);
+        let old = rules
+            .iter()
+            .find(|r| r.pattern == "old.example.com")
+            .unwrap();
+        assert_eq!(old.client, "*");
+        assert_eq!(old.action, RuleAction::Allow);
+        let hf = rules.iter().find(|r| r.pattern == ".hf.co").unwrap();
+        assert_eq!(hf.client, "immich-ml");
+        assert_eq!(hf.action, RuleAction::Allow);
 
         let upserted = db
             .upsert_allowlist(
                 "old.example.com".to_string(),
-                "global".to_string(),
+                "*".to_string(),
                 RuleAction::Deny,
                 String::new(),
                 true,
@@ -1099,6 +1278,7 @@ mod tests {
             .unwrap();
         assert_eq!(upserted.action, RuleAction::Deny);
         assert_eq!(upserted.note, "legacy");
+        assert_eq!(upserted.client, "*");
 
         assert!(
             db.record_discovered_domain("new.example.com".to_string(), "auto".to_string())
@@ -1121,5 +1301,10 @@ mod tests {
                 .as_deref(),
             Some("allow")
         );
+        db.close().await.unwrap();
+
+        // Re-opening is idempotent
+        let db2 = Database::open(&db_path, 100).unwrap();
+        assert_eq!(db2.list_allowlist().await.unwrap().len(), 3);
     }
 }

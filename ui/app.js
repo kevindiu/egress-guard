@@ -241,6 +241,7 @@
       state.total = page.total;
       state.sources = page.sources || [];
       renderSourceFilter();
+      renderClientSuggestions();
       renderLogs();
     } catch (err) {
       toast(err.message, "error");
@@ -262,6 +263,38 @@
       if (src === current) opt.selected = true;
       select.appendChild(opt);
     });
+  }
+
+  function renderClientSuggestions() {
+    const datalist = document.getElementById("client-suggestions");
+    if (!datalist) return;
+    const names = new Set();
+    (state.sources || []).forEach((s) => {
+      const v = (s || "").trim();
+      if (v && v !== "*") names.add(v);
+    });
+    (state.rules || []).forEach((r) => {
+      const v = (r.client || r.scope || "").trim();
+      if (v && v !== "*" && v.toLowerCase() !== "global") names.add(v);
+    });
+    (state.sourceLabels || []).forEach((l) => {
+      const v = (l.label || "").trim();
+      if (v && v !== "*") names.add(v);
+    });
+
+    datalist.innerHTML = "";
+    const globalOpt = document.createElement("option");
+    globalOpt.value = "*";
+    globalOpt.textContent = "* (Global)";
+    datalist.appendChild(globalOpt);
+
+    Array.from(names)
+      .sort((a, b) => a.localeCompare(b))
+      .forEach((name) => {
+        const opt = document.createElement("option");
+        opt.value = name;
+        datalist.appendChild(opt);
+      });
   }
 
   function matchesActiveFilters(entry) {
@@ -357,6 +390,7 @@
 
     const tdAct = document.createElement("td");
     const isDomain = entry.target_host && !isIpLiteral(entry.target_host);
+    const clientName = (entry.source_name || entry.source_ip || "").trim();
     if (entry.decision === "DENIED" || entry.decision === "WOULD_DENY") {
       const canQuickAllow =
         (entry.reason === "not_in_allowlist" ||
@@ -367,21 +401,31 @@
         const wrap = document.createElement("div");
         wrap.className = "quick-actions";
 
-        const exactBtn = document.createElement("button");
-        exactBtn.className = "btn btn-allow btn-xs";
-        exactBtn.textContent = `Allow ${entry.target_host}`;
-        exactBtn.addEventListener("click", () => quickSetRule(entry.target_host, "global", "ALLOW", exactBtn));
-        wrap.appendChild(exactBtn);
+        if (clientName) {
+          const exactBtn = document.createElement("button");
+          exactBtn.className = "btn btn-allow btn-xs";
+          exactBtn.textContent = `Allow (${clientName})`;
+          exactBtn.title = `Allow ${entry.target_host} for ${clientName}`;
+          exactBtn.addEventListener("click", () => quickSetRule(entry.target_host, clientName, "ALLOW", exactBtn));
+          wrap.appendChild(exactBtn);
 
-        const wild = wildcardSuggestion(entry.target_host);
-        if (wild && wild.startsWith(".")) {
-          const wildBtn = document.createElement("button");
-          wildBtn.className = "btn btn-secondary btn-xs";
-          wildBtn.textContent = wild;
-          wildBtn.title = `Allow wildcard ${wild} (matches root & subdomains)`;
-          wildBtn.addEventListener("click", () => quickSetRule(wild, "global", "ALLOW", wildBtn));
-          wrap.appendChild(wildBtn);
+          const wild = wildcardSuggestion(entry.target_host);
+          if (wild && wild.startsWith(".")) {
+            const wildBtn = document.createElement("button");
+            wildBtn.className = "btn btn-secondary btn-xs";
+            wildBtn.textContent = `${wild} (${clientName})`;
+            wildBtn.title = `Allow wildcard ${wild} for ${clientName} (matches root & subdomains)`;
+            wildBtn.addEventListener("click", () => quickSetRule(wild, clientName, "ALLOW", wildBtn));
+            wrap.appendChild(wildBtn);
+          }
         }
+
+        const globalBtn = document.createElement("button");
+        globalBtn.className = clientName ? "btn btn-ghost btn-xs" : "btn btn-allow btn-xs";
+        globalBtn.textContent = "Allow Global (*)";
+        globalBtn.title = `Allow ${entry.target_host} globally for all clients (*)`;
+        globalBtn.addEventListener("click", () => quickSetRule(entry.target_host, "*", "ALLOW", globalBtn));
+        wrap.appendChild(globalBtn);
 
         tdAct.appendChild(wrap);
       } else if (entry.reason === "private_ip_blocked" || entry.reason === "port_denied") {
@@ -395,19 +439,30 @@
       const wrap = document.createElement("div");
       wrap.className = "quick-actions";
 
+      const targetClient = clientName || "*";
       const blockBtn = document.createElement("button");
       blockBtn.className = "btn btn-deny-xs btn-xs";
-      blockBtn.textContent = `Block ${entry.target_host}`;
-      blockBtn.addEventListener("click", () => quickSetRule(entry.target_host, "global", "DENY", blockBtn));
+      blockBtn.textContent = clientName ? `Block (${clientName})` : "Block Global (*)";
+      blockBtn.title = `Block ${entry.target_host} for ${targetClient}`;
+      blockBtn.addEventListener("click", () => quickSetRule(entry.target_host, targetClient, "DENY", blockBtn));
       wrap.appendChild(blockBtn);
+
+      if (clientName) {
+        const globalBlockBtn = document.createElement("button");
+        globalBlockBtn.className = "btn btn-ghost btn-xs";
+        globalBlockBtn.textContent = "Block Global (*)";
+        globalBlockBtn.title = `Block ${entry.target_host} globally for all clients (*)`;
+        globalBlockBtn.addEventListener("click", () => quickSetRule(entry.target_host, "*", "DENY", globalBlockBtn));
+        wrap.appendChild(globalBlockBtn);
+      }
 
       const wild = wildcardSuggestion(entry.target_host);
       if (wild && wild.startsWith(".")) {
         const wildBlockBtn = document.createElement("button");
         wildBlockBtn.className = "btn btn-secondary btn-xs";
         wildBlockBtn.textContent = `!${wild}`;
-        wildBlockBtn.title = `Block wildcard ${wild} (overrides allow rules)`;
-        wildBlockBtn.addEventListener("click", () => quickSetRule(wild, "global", "DENY", wildBlockBtn));
+        wildBlockBtn.title = `Block wildcard ${wild} for ${targetClient} (overrides allow rules)`;
+        wildBlockBtn.addEventListener("click", () => quickSetRule(wild, targetClient, "DENY", wildBlockBtn));
         wrap.appendChild(wildBlockBtn);
       }
 
@@ -418,7 +473,7 @@
     return tr;
   }
 
-  async function quickSetRule(pattern, scope, action, btn) {
+  async function quickSetRule(pattern, client, action, btn) {
     btn.disabled = true;
     try {
       await api("/api/allowlist", {
@@ -426,14 +481,15 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           pattern,
-          scope,
+          client,
           action,
           note: "Updated from live monitor",
           enabled: true,
           upsert: true,
         }),
       });
-      toast(`${action === "DENY" ? "Blocked" : "Allowed"} ${pattern} (${scope})`, "success");
+      const label = client === "*" ? "Global (*)" : client;
+      toast(`${action === "DENY" ? "Blocked" : "Allowed"} ${pattern} for ${label}`, "success");
       loadStats();
     } catch (err) {
       toast(err.message, "error");
@@ -469,6 +525,7 @@
         state.sources.push(entry.source_name);
         state.sources.sort();
         renderSourceFilter();
+        renderClientSuggestions();
       }
 
       if (state.paused) return;
@@ -501,6 +558,7 @@
     try {
       state.rules = await api("/api/allowlist");
       renderAllowlist();
+      renderClientSuggestions();
       loadStats();
     } catch (err) {
       toast(err.message, "error");
@@ -514,12 +572,14 @@
 
     const q = state.allowlistSearch.trim().toLowerCase();
     const filtered = q
-      ? state.rules.filter(
-          (r) =>
+      ? state.rules.filter((r) => {
+          const client = (r.client || r.scope || "*").toLowerCase();
+          return (
             r.pattern.toLowerCase().includes(q) ||
-            r.scope.toLowerCase().includes(q) ||
+            client.includes(q) ||
             r.note.toLowerCase().includes(q)
-        )
+          );
+        })
       : state.rules;
 
     if (filtered.length === 0) {
@@ -590,10 +650,14 @@
       tdPat.appendChild(typeBadge);
       tr.appendChild(tdPat);
 
-      const tdScope = document.createElement("td");
-      tdScope.className = "mono";
-      tdScope.textContent = rule.scope;
-      tr.appendChild(tdScope);
+      const tdClient = document.createElement("td");
+      const client = (rule.client || rule.scope || "*").trim();
+      const isGlobal = client === "*" || client.toLowerCase() === "global";
+      const clientBadge = document.createElement("span");
+      clientBadge.className = `badge ${isGlobal ? "badge-scope-global" : "badge-scope-client mono"}`;
+      clientBadge.textContent = isGlobal ? "* (Global)" : client;
+      tdClient.appendChild(clientBadge);
+      tr.appendChild(tdClient);
 
       const tdNote = document.createElement("td");
       tdNote.className = "muted";
@@ -633,7 +697,7 @@
     document.getElementById("edit-id").value = String(rule.id);
     document.getElementById("edit-pattern").value = rule.pattern;
     document.getElementById("edit-action").value = (rule.action || "ALLOW").toUpperCase();
-    document.getElementById("edit-scope").value = rule.scope;
+    document.getElementById("edit-client").value = rule.client || rule.scope || "*";
     document.getElementById("edit-note").value = rule.note || "";
     document.getElementById("edit-modal").hidden = false;
   }
@@ -643,6 +707,7 @@
     try {
       state.sourceLabels = await api("/api/sources");
       renderSources();
+      renderClientSuggestions();
     } catch (err) {
       toast(err.message, "error");
     }
@@ -825,17 +890,17 @@
       e.preventDefault();
       const pattern = document.getElementById("rule-pattern").value.trim();
       const action = document.getElementById("rule-action").value;
-      const scope = document.getElementById("rule-scope").value.trim() || "global";
+      const client = document.getElementById("rule-client").value.trim() || "*";
       const note = document.getElementById("rule-note").value.trim();
       try {
         await api("/api/allowlist", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pattern, action, scope, note, enabled: true }),
+          body: JSON.stringify({ pattern, action, client, note, enabled: true }),
         });
         document.getElementById("rule-pattern").value = "";
         document.getElementById("rule-note").value = "";
-        toast(`Added ${action} rule for ${pattern}`, "success");
+        toast(`Added ${action} rule for ${pattern} (${client === "*" ? "Global" : client})`, "success");
         loadAllowlist();
       } catch (err) {
         toast(err.message, "error");
@@ -888,16 +953,16 @@
       const id = document.getElementById("edit-id").value;
       const pattern = document.getElementById("edit-pattern").value.trim();
       const action = document.getElementById("edit-action").value;
-      const scope = document.getElementById("edit-scope").value.trim() || "global";
+      const client = document.getElementById("edit-client").value.trim() || "*";
       const note = document.getElementById("edit-note").value.trim();
       try {
         await api(`/api/allowlist/${id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pattern, action, scope, note }),
+          body: JSON.stringify({ pattern, action, client, note }),
         });
         editModal.hidden = true;
-        toast(`Updated ${pattern} (${action})`, "success");
+        toast(`Updated ${pattern} (${action}, ${client === "*" ? "Global" : client})`, "success");
         loadAllowlist();
       } catch (err) {
         toast(err.message, "error");

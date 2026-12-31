@@ -473,6 +473,8 @@ tbody tr:hover { background: rgba(127, 145, 175, 0.05); }
 .badge-audit { background: var(--warn-bg); color: var(--warn); }
 .badge-wildcard { background: rgba(79, 140, 255, 0.16); color: var(--accent); }
 .badge-exact { background: var(--surface-2); color: var(--muted); }
+.badge-scope-global { background: var(--surface-2); color: var(--muted); }
+.badge-scope-client { background: rgba(79, 140, 255, 0.16); color: var(--accent); }
 .badge-lock { background: var(--warn-bg); color: var(--warn); }
 
 .reason-text {
